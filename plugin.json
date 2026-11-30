@@ -1,0 +1,30 @@
+{
+  "pluginmetadataversion": 2,
+  "name": "PE Rebuilder",
+  "type": [
+    "helper"
+  ],
+  "api": [
+    "python3"
+  ],
+  "description": "Rebuild a PE file from a memory dump using its IAT",
+  "longdescription": "Rebuild a loadable PE file from the memory image of a module, with an import directory reconstructed from its Import Address Table. Run a packed program under the Binary Ninja debugger until it has unpacked itself, then write the module back out as a PE file whose imports the Windows loader can resolve again.\n\n## Quick start\n\n1. Run the program under the debugger to its original entry point.\n2. Right-click the entry point and choose *Plugins > PE Rebuilder > Rebuild PE with Entry Point Here...* (or *Rebuild PE with Current IP as Entry Point...* while paused there) and save the file.\n3. Optionally *Save Module Map from Debugger...* to rebuild the dump later without the debugger.\n\nFor a dump written by another tool, open it as a Raw view, *Load Module Map...* and *Rebuild PE...*. *Scan IAT* shows what a rebuild would import without writing anything.\n\n## Highlights\n\n- Uses the import directory left in memory (names hooked slots, ordinals and API set DLLs exactly), the IAT scan and redirection stubs traced to their exports.\n- Prefers public DLLs over the implementation DLLs they forward to (ole32 over combase, kernel32 over kernelbase).\n- Rejects lone hits that no code reads and never makes a code section writable.\n- Keeps delay-loaded DLLs delay-loaded, validates base relocations, resets the security cookie, restores Control Flow Guard pointers, reports TLS callbacks and appends the original overlay.\n- Rebuilds and scans any module of the debugged process, or a PE image mapped by hand at an address (its load base found from its relocated pointers), with the entry point you pick.\n- Import override files (per module) to correct slots by hand; reports with clickable addresses.\n\nAll commands are in the Plugins > PE Rebuilder menu. See the README for the details, the file formats and the settings.",
+  "license": {
+    "name": "MIT",
+    "text": "MIT License\n\nCopyright (c) 2026 Kazuma Matsumoto\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+  },
+  "platforms": [
+    "Darwin",
+    "Linux",
+    "Windows"
+  ],
+  "installinstructions": {
+    "Darwin": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Linux": "Install via the Extension Manager (Plugins > Manage Extensions).",
+    "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
+  },
+  "dependencies": {},
+  "version": "1.0.0",
+  "author": "Kazuma Matsumoto",
+  "minimumbinaryninjaversion": 10601
+}
