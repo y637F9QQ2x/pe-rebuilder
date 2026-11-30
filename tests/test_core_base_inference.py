@@ -209,3 +209,22 @@ def test_a_three_way_tie_is_broken_by_the_function_starts_in_pdata():
     image.write(pdata, struct.pack("<III", functions[0] + 0x10000, 0, 0) + struct.pack("<III", functions[1] + 0x20000, 0, 0))
     image.directory(DIR_EXCEPTION, pdata, 24)  # one hit at each lower base: still a tie
     assert infer_load_base(image.bytes(), parse_pe_header(image.bytes()), preferred=HEADER_BASE) is None
+
+
+def test_rebuild_keeps_the_relocations_when_a_tie_is_broken_by_pdata():
+    """rebuild_pe at the wrong load base, with the three-way tie that .pdata
+    breaks: the base is inferred and the relocations are kept, not stripped."""
+    from pe_rebuilder.core.constants import DIR_EXCEPTION
+
+    image = Image(base=HEADER_BASE, text=0x20000)
+    text, rdata = image.rva[".text"], image.rva[".rdata"]
+    functions = [text + 0x40 * index for index in range(8)]
+    _relocate(image, functions + [text + 0x208, text + 0x300], LOADED_AT)
+    pdata = rdata + 0x200
+    image.write(pdata, b"".join(struct.pack("<III", start, start + 0x40, rdata + 0x300) for start in functions))
+    image.directory(DIR_EXCEPTION, pdata, 12 * len(functions))
+    result = rebuild_pe(image.bytes(), None, HEADER_BASE, options=RebuildOptions(rebuild_imports=False))
+    assert result.inferred_base == LOADED_AT and not result.relocations_stripped
+    assert parse_pe_header(result.data).directory(DIR_BASERELOC).is_present
+    assert any(note.startswith(f"the image seems to be loaded at {LOADED_AT:#x}") for note in result.warnings)
+    assert not any("relocation directory is unusable" in note for note in result.warnings)
