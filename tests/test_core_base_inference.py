@@ -194,7 +194,7 @@ def test_a_three_way_tie_is_broken_by_the_function_starts_in_pdata():
     image = Image(base=HEADER_BASE, text=0x20000)
     text, rdata = image.rva[".text"], image.rva[".rdata"]
     functions = [text + 0x40 * index for index in range(8)]
-    _relocate(image, functions + [text + 0x208, text + 0x400], LOADED_AT)  # all low in the image
+    _relocate(image, functions + [text + 0x208, text + 0x300], LOADED_AT)  # all low in the image
     header = parse_pe_header(image.bytes())
     tied = [LOADED_AT - 0x10000 * index for index in range(3)]
     assert all(infer_load_base(image.bytes(), header, preferred=base) == base for base in tied)
@@ -206,6 +206,6 @@ def test_a_three_way_tie_is_broken_by_the_function_starts_in_pdata():
     header = parse_pe_header(image.bytes())
     assert infer_load_base(image.bytes(), header, preferred=HEADER_BASE) == LOADED_AT
     assert infer_load_base(image.bytes(), header) == LOADED_AT
-    image.write(pdata, struct.pack("<III", functions[0] - 0x10000, 0, 0) + struct.pack("<III", functions[1] - 0x20000, 0, 0))
+    image.write(pdata, struct.pack("<III", functions[0] + 0x10000, 0, 0) + struct.pack("<III", functions[1] + 0x20000, 0, 0))
     image.directory(DIR_EXCEPTION, pdata, 24)  # one hit at each lower base: still a tie
     assert infer_load_base(image.bytes(), parse_pe_header(image.bytes()), preferred=HEADER_BASE) is None
