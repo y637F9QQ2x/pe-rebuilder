@@ -24,6 +24,7 @@ from typing import Callable, Optional
 from .byte_reader import Buffer
 from .constants import (
     DIR_BASERELOC,
+    DIR_EXCEPTION,
     DIR_LOAD_CONFIG,
     DIR_TLS,
     MACHINE_AMD64,
@@ -260,6 +261,18 @@ def _plausible(rva: int, header: PEHeader) -> bool:
     return rva == 0 or header.section_for_rva(rva) is not None
 
 
+def _function_starts(blob: bytes, header: PEHeader) -> frozenset[int]:
+    """The function start RVAs (BeginAddress) the exception directory lists
+    inside the image."""
+    directory = header.directory(DIR_EXCEPTION)
+    if not directory.is_present:
+        return frozenset()
+    stride = 12 if header.machine == MACHINE_AMD64 else 8
+    end = min(directory.rva + directory.size, len(blob))
+    starts = (struct.unpack_from("<I", blob, at)[0] for at in range(directory.rva, end - 3, stride))
+    return frozenset(start for start in starts if 0 < start < len(blob))
+
+
 def infer_load_base(image: Buffer, header: PEHeader, *, preferred: Optional[int] = None) -> Optional[int]:
     """The address the image was relocated to, inferred from the values of
     its relocated pointers, or None when they do not tell.
@@ -271,8 +284,10 @@ def infer_load_base(image: Buffer, header: PEHeader, *, preferred: Optional[int]
     anyway.  ``preferred`` (typically the header's ImageBase or a base the
     user gave) is returned when it is consistent with the pointers.  Bases are
     looked for at 64 KiB alignment (the allocation granularity of Windows),
-    then at page alignment; when several bases fit equally well (or none is
-    aligned), the result is None."""
+    then at page alignment; when several bases fit equally well, the one at
+    which the most pointers land on function starts the exception directory
+    lists wins, and when that does not tell either (or none is aligned), the
+    result is None."""
     blob = bytes(image)
     values = sorted(relocated_pointers(blob, header))
     count = len(values)
@@ -325,6 +340,11 @@ def infer_load_base(image: Buffer, header: PEHeader, *, preferred: Optional[int]
         # (A preferred base among them would have met the quorum above.)
         top = max(scored.values())
         winners = sorted(base for base, score in scored.items() if score == top)
+        if len(winners) > 1:  # break a tie with the pointers that land on function starts
+            starts = _function_starts(blob, header)
+            hits = {base: sum(1 for value in values if value - base in starts) for base in winners}
+            most = max(hits.values())
+            winners = [base for base in winners if hits[base] == most] if most else winners
         return winners[0] if len(winners) == 1 else None
     return None
 

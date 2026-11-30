@@ -184,3 +184,28 @@ def test_unaligned_or_too_many_bases_give_no_answer(monkeypatch):
     header = parse_pe_header(image.bytes())
     monkeypatch.setattr(fixups, "MAX_BASE_CANDIDATES", 1)
     assert infer_load_base(image.bytes(), header, preferred=HEADER_BASE) is None
+
+
+def test_a_three_way_tie_is_broken_by_the_function_starts_in_pdata():
+    """notepad.exe relocated to L: its pointers fit L, L - 64 KiB and L - 128 KiB
+    equally well; only at L do they land on the functions .pdata lists."""
+    from pe_rebuilder.core.constants import DIR_EXCEPTION
+
+    image = Image(base=HEADER_BASE, text=0x20000)
+    text, rdata = image.rva[".text"], image.rva[".rdata"]
+    functions = [text + 0x40 * index for index in range(8)]
+    _relocate(image, functions + [text + 0x208, text + 0x400], LOADED_AT)  # all low in the image
+    header = parse_pe_header(image.bytes())
+    tied = [LOADED_AT - 0x10000 * index for index in range(3)]
+    assert all(infer_load_base(image.bytes(), header, preferred=base) == base for base in tied)
+    assert infer_load_base(image.bytes(), header, preferred=LOADED_AT + 0x10000) is None  # a three-way tie
+    assert infer_load_base(image.bytes(), header, preferred=LOADED_AT - 0x30000) is None
+    pdata = rdata + 0x200
+    image.write(pdata, b"".join(struct.pack("<III", start, start + 0x40, rdata + 0x300) for start in functions))
+    image.directory(DIR_EXCEPTION, pdata, 12 * len(functions))
+    header = parse_pe_header(image.bytes())
+    assert infer_load_base(image.bytes(), header, preferred=HEADER_BASE) == LOADED_AT
+    assert infer_load_base(image.bytes(), header) == LOADED_AT
+    image.write(pdata, struct.pack("<III", functions[0] - 0x10000, 0, 0) + struct.pack("<III", functions[1] - 0x20000, 0, 0))
+    image.directory(DIR_EXCEPTION, pdata, 24)  # one hit at each lower base: still a tie
+    assert infer_load_base(image.bytes(), parse_pe_header(image.bytes()), preferred=HEADER_BASE) is None

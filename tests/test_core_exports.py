@@ -317,6 +317,25 @@ def test_api_set_schema_picks_the_host():
     assert build_export_map([caller, other, kernelbase], api_sets=schema)["caller.dll"] == {0x50: "F"}
 
 
+def test_api_set_host_that_forwards_back_to_the_contract_falls_back_to_the_usual_hosts():
+    """kernel32 forwards to API sets whose default host is kernel32 itself."""
+    kernel32 = _module("KERNEL32.DLL", 0x9000, {0x9100: "Own"}, {
+        "F": "api-ms-win-core-x-l1-1-0.F", "G": "API-MS-Win-Core-X-L1-1-1.G", "H": "NTDLL.H", "Lost": "api-ms-win-core-x-l1-1-0.Lost",
+    })
+    kernelbase = _module("kernelbase.dll", 0x8000, {0x8100: "F", 0x8200: "G"})
+    ntdll = _module("ntdll.dll", 0x7000, {0x7100: "H"})
+    modules = {"kernel32": kernel32, "kernelbase": kernelbase, "ntdll": ntdll}
+    schema = {"api-ms-win-core-x-l1-1": "kernel32.dll"}
+    assert resolve_forwarder("api-ms-win-core-x-l1-1-0.F", modules, api_sets=schema) == 0x8100
+    assert resolve_forwarder("api-ms-win-core-x-l1-1-0.G", modules, api_sets=schema) == 0x8200  # other version, case
+    assert resolve_forwarder("api-ms-win-core-x-l1-1-0.H", modules, api_sets=schema) == 0x7100  # a real forwarder is followed
+    assert resolve_forwarder("api-ms-win-core-x-l1-1-0.Own", modules, api_sets=schema) == 0x9100
+    assert resolve_forwarder("api-ms-win-core-x-l1-1-0.Lost", modules, api_sets=schema) is None  # no host has it
+    assert build_export_map([kernel32, kernelbase, ntdll], api_sets=schema)["KERNEL32.DLL"] == {
+        0x9100: "Own", 0x8100: "F", 0x8200: "G", 0x7100: "H",
+    }
+
+
 def test_the_export_index_keeps_every_name_of_an_address():
     """Aliases and ordinals are kept next to the preferred name, also for
     forwarders and for the resolved entries of a module map."""

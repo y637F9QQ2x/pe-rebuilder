@@ -352,6 +352,9 @@ def resolve_forwarder(
             host = api_sets.get(api_set_key(key))
             if host:
                 module = modules_by_key.get(module_key(host))
+                back = module.forwarders.get(function, "") if module is not None and function not in module.symbols else ""
+                if back.rpartition(".")[2] == function and api_set_key(back.rpartition(".")[0]) == api_set_key(key):
+                    module = None  # the host forwards back to this contract (kernel32): use the usual hosts
         if module is not None:
             candidates = [module]
         elif key.startswith(_API_SET_PREFIXES):
