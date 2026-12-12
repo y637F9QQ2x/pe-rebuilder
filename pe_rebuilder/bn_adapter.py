@@ -16,6 +16,7 @@ import contextlib
 import json
 import os
 import re
+import stat
 import struct
 import tempfile
 import threading
@@ -39,14 +40,18 @@ from .core.pe_parser import PEHeader, effective_raw_offset, parse_pe_header
 from .core.rebuild import RebuildOptions, RebuildResult, fill_empty_directories, rebuild_pe, repair_header
 
 __all__ = [
+    "BASE_PENDING",
     "HEADER_AUTO",
     "HEADER_DISK",
     "HEADER_MEMORY",
     "LOGGER_NAME",
+    "METADATA_VERSION",
     "MODULE_MAP_KEY",
+    "MODULE_OVERRIDES_FORMAT",
     "MODULE_OVERRIDES_KEY",
     "NO_EXPORTS_MESSAGE",
     "OVERRIDES_KEY",
+    "STATE_FORMAT",
     "STATE_KEY",
     "AdapterError",
     "AnnotationResult",
@@ -253,6 +258,21 @@ def session_lock(bv: Any) -> threading.Lock:
 
 _NUMBER_KEYS = ("base", "oep", "oep_rva")
 _TEXT_KEYS = ("module_map", "overrides")
+STATE_FORMAT = "pe-rebuilder-state"
+MODULE_OVERRIDES_FORMAT = "pe-rebuilder-module-overrides"
+METADATA_VERSION = 1
+"""Version written into the per-view JSON documents.  Readers take the keys
+they know whatever the version says; a document without one is version 0
+(written by earlier versions)."""
+
+
+def _parse_json(text: str) -> Any:
+    """``json.loads(text)``, or None for damaged text (including nesting deep
+    enough to exhaust the recursion limit, or memory)."""
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError, MemoryError):
+        return None
 
 
 def load_state(bv: Any) -> dict[str, Any]:
@@ -267,10 +287,7 @@ def load_state(bv: Any) -> dict[str, Any]:
         return {}
     if not isinstance(raw, str):
         return {}
-    try:
-        value = json.loads(raw)
-    except ValueError:
-        return {}
+    value = _parse_json(raw)
     state: dict[str, Any] = {}
     if isinstance(value, dict):
         for key in _NUMBER_KEYS:
@@ -290,7 +307,9 @@ def load_state(bv: Any) -> dict[str, Any]:
 
 
 def save_state(bv: Any, **changes: Any) -> dict[str, Any]:
-    """Update the stored state (``None`` removes a key) and return it."""
+    """Update the stored state (``None`` removes a key) and return it.  The
+    stored document is versioned JSON (``format`` and ``version`` keys);
+    damaged state is replaced."""
     state = load_state(bv)
     for key, value in changes.items():
         if value is None:
@@ -298,6 +317,7 @@ def save_state(bv: Any, **changes: Any) -> dict[str, Any]:
         else:
             state[key] = value
     encoded = {key: (f"{value:#x}" if key in _NUMBER_KEYS else value) for key, value in state.items()}
+    encoded.update(format=STATE_FORMAT, version=METADATA_VERSION)
     bv.store_metadata(STATE_KEY, json.dumps(encoded, sort_keys=True))
     return state
 
@@ -564,14 +584,36 @@ def is_own_module(bv: Any, module: LoadedModule, view: Any = None) -> bool:
     return any(header is not None and _identity(header) == _identity(theirs) for header in mine)
 
 
-def _inferred_base(view: Any, address: int, header: PEHeader) -> Optional[int]:
+def _inferred_base(
+    view: Any, address: int, header: PEHeader, *, is_cancelled: Optional[CancelCallback] = None
+) -> Optional[int]:
     """The load base the relocated pointers of the image at ``address`` point
     to (see :func:`.core.fixups.infer_load_base`)."""
     size = header.size_of_image
     if not 0 < size <= MAX_IMAGE_SIZE:
         return None
-    image, _ = read_memory(view, address, size)
-    return infer_load_base(image, header, preferred=header.image_base)
+    image, _ = read_memory(view, address, size, is_cancelled=is_cancelled)
+    return infer_load_base(image, header, preferred=header.image_base, is_cancelled=is_cancelled)
+
+
+_NOT_A_PE_ORIGIN = "the address of the image (its headers are not a PE header)"
+BASE_PENDING = "the ImageBase in its headers, unless its relocated pointers show another (checked when it runs)"
+"""``base_origin`` of an :class:`ImageSource` whose load base still has to be
+inferred from its relocated pointers (``image_source(..., infer_base=False)``):
+:func:`rebuild_view` and :func:`scan_view` do it in the background on the image
+they read anyway."""
+
+
+def _base_from_pointers(header: PEHeader, inferred: Optional[int]) -> tuple[int, str, tuple[str, ...]]:
+    """``(load base, where it came from, notes)`` for an image whose headers
+    are ``header`` and whose relocated pointers point to ``inferred``."""
+    if inferred is None or inferred == header.image_base:
+        return header.image_base, "the ImageBase in its headers", ()
+    return inferred, f"inferred from its relocated pointers (its headers say ImageBase {header.image_base:#x})", (
+        f"the image seems to be loaded at {inferred:#x}: its relocated pointers point into an image at that address, "
+        f"while its headers give ImageBase {header.image_base:#x} (a loader relocated it without updating the "
+        f"headers); {inferred:#x} is used as the load base",
+    )
 
 
 def _offline_load_base(view: Any, address: int) -> tuple[int, str, tuple[str, ...]]:
@@ -581,15 +623,43 @@ def _offline_load_base(view: Any, address: int) -> tuple[int, str, tuple[str, ..
     mapper that did not update the headers)."""
     header = _header_at(view, address)
     if header is None:
-        return address, "the address of the image (its headers are not a PE header)", ()
-    inferred = _inferred_base(view, address, header)
-    if inferred is None or inferred == header.image_base:
-        return header.image_base, "the ImageBase in its headers", ()
-    return inferred, f"inferred from its relocated pointers (its headers say ImageBase {header.image_base:#x})", (
-        f"the image seems to be loaded at {inferred:#x}: its relocated pointers point into an image at that address, "
-        f"while its headers give ImageBase {header.image_base:#x} (a loader relocated it without updating the "
-        f"headers); {inferred:#x} is used as the load base",
-    )
+        return address, _NOT_A_PE_ORIGIN, ()
+    return _base_from_pointers(header, _inferred_base(view, address, header))
+
+
+def _settle_into(
+    notes: list[str], source: ImageSource, image: bytes, is_cancelled: Optional[CancelCallback]
+) -> ImageSource:
+    """:func:`_settle_load_base`, with the notes it adds inserted into
+    ``notes`` where the source's own notes end (where they are when the base
+    is inferred up front)."""
+    settled = _settle_load_base(source, image, is_cancelled=is_cancelled)
+    added = settled.notes[len(source.notes) :]
+    if added:
+        notes[len(source.notes) : len(source.notes)] = added
+    return settled
+
+
+def _settle_load_base(
+    source: ImageSource, image: bytes, *, is_cancelled: Optional[CancelCallback] = None
+) -> ImageSource:
+    """``source`` with its load base inferred from the image's relocated
+    pointers when it was left pending (:data:`BASE_PENDING`); ``image`` is the
+    memory image already read from ``source``.  The result is the one
+    :func:`_offline_load_base` gives."""
+    if source.base_origin != BASE_PENDING:
+        return source
+    try:
+        header = parse_pe_header(image[:PAGE_SIZE])
+    except ParseError:
+        return replace(source, load_base=source.read_address, base_origin=_NOT_A_PE_ORIGIN)
+    size = header.size_of_image
+    inferred = None
+    if 0 < size <= MAX_IMAGE_SIZE:
+        blob = image[:size] + bytes(max(0, size - len(image)))
+        inferred = infer_load_base(blob, header, preferred=header.image_base, is_cancelled=is_cancelled)
+    load, origin, notes = _base_from_pointers(header, inferred)
+    return replace(source, load_base=load, base_origin=origin, notes=source.notes + notes)
 
 
 def load_base_choices(bv: Any, address: int) -> list[tuple[int, str]]:
@@ -607,7 +677,7 @@ def load_base_choices(bv: Any, address: int) -> list[tuple[int, str]]:
     return choices
 
 
-def image_source(bv: Any, *, base: Optional[int] = None) -> ImageSource:
+def image_source(bv: Any, *, base: Optional[int] = None, infer_base: bool = True) -> ImageSource:
     """Find the memory image of the view's module.
 
     With a connected debugger the image is read from the debugged process: the
@@ -626,6 +696,12 @@ def image_source(bv: Any, *, base: Optional[int] = None) -> ImageSource:
     image's first byte and its load address is ``base``, the stored base, or
     the ImageBase in its headers (unless its relocated pointers show that it
     was loaded elsewhere); any other view is read at its image base.
+
+    Inferring the load base from the relocated pointers reads the whole image.
+    With ``infer_base=False`` (for command callbacks, which must return
+    quickly) that is left to :func:`rebuild_view` and :func:`scan_view`, which
+    read the image in the background anyway: the source then carries the
+    ImageBase in its headers and ``base_origin`` :data:`BASE_PENDING`.
     """
     state = load_state(bv)
     explicit = base is not None
@@ -684,6 +760,11 @@ def image_source(bv: Any, *, base: Optional[int] = None) -> ImageSource:
         start = _view_base(bv)
         if base is not None:
             return ImageSource(bv, start, base, view_base=start, base_set_by_hand=by_hand)
+        if not infer_base:
+            header = _header_at(bv, start)
+            if header is None:
+                return ImageSource(bv, start, start, view_base=start, base_origin=_NOT_A_PE_ORIGIN)
+            return ImageSource(bv, start, header.image_base, view_base=start, base_origin=BASE_PENDING)
         load, origin, notes = _offline_load_base(bv, start)
         return ImageSource(bv, start, load, view_base=start, notes=notes, base_origin=origin)
     start = _view_base(bv)
@@ -779,42 +860,75 @@ def _image_size(bv: Any, source: ImageSource) -> int:
     return max(header.size_of_image, source.size_hint)
 
 
+def _region_starts(controller: Any, address: int) -> list[int]:
+    """Starts of the debugger's memory regions at or below ``address`` (at most
+    :data:`MAX_IMAGE_SEARCH` below it, page-aligned), highest first; empty when
+    there is no debugger or it reports no map."""
+    if controller is None:
+        return []
+    low = max(0, address - MAX_IMAGE_SEARCH)
+    try:
+        regions = list(controller.memory_map)
+    except Exception:
+        regions = []
+    starts = []
+    for region in regions:
+        try:
+            start = int(region.start)
+        except Exception:
+            continue
+        if low <= start <= address and start % PAGE_SIZE == 0:
+            starts.append(start)
+    return sorted(set(starts), reverse=True)
+
+
 def _header_candidates(controller: Any, address: int) -> list[int]:
     """Page addresses at or below ``address`` where the MZ header of an image
     that contains it may be: the starts of the debugger's memory regions when
     it reports a map, else every page down to :data:`MAX_IMAGE_SEARCH` below."""
+    starts = _region_starts(controller, address)
+    if starts:
+        return starts
     low = max(0, address - MAX_IMAGE_SEARCH)
-    if controller is not None:
-        try:
-            regions = list(controller.memory_map)
-        except Exception:
-            regions = []
-        starts = []
-        for region in regions:
-            try:
-                start = int(region.start)
-            except Exception:
-                continue
-            if low <= start <= address and start % PAGE_SIZE == 0:
-                starts.append(start)
-        if starts:
-            return sorted(set(starts), reverse=True)
     top = address - address % PAGE_SIZE
     return list(range(top, low - 1, -PAGE_SIZE))
 
 
-def source_containing(bv: Any, address: int) -> tuple[ImageSource, int]:
+def _mz_candidates(controller: Any, view: Any, address: int) -> Iterator[int]:
+    """The :func:`_header_candidates` of ``address`` that start with "MZ" in
+    ``view``, highest first.  Without a memory map the pages are read in
+    blocks of :data:`READ_CHUNK` bytes, not one read per page."""
+    starts = _region_starts(controller, address)
+    if starts:
+        for start in starts:
+            if _safe_read(view, start, 2) == b"MZ":
+                yield start
+        return
+    low = max(0, address - MAX_IMAGE_SEARCH)
+    first = -(-low // PAGE_SIZE) * PAGE_SIZE  # the lowest candidate page
+    block_end = address - address % PAGE_SIZE + PAGE_SIZE
+    while block_end > first:
+        block_start = max(first, block_end - READ_CHUNK)
+        data, _ = read_memory(view, block_start, block_end - block_start)
+        for page in range(block_end - PAGE_SIZE, block_start - 1, -PAGE_SIZE):
+            if data[page - block_start : page - block_start + 2] == b"MZ":
+                yield page
+        block_end = block_start
+
+
+def source_containing(bv: Any, address: int, *, infer_base: bool = True) -> tuple[ImageSource, int]:
     """The image ``address`` of this view lies in, and the address's RVA in it:
     the view's module, else (with the debugger) the module of the process that
     contains it, else a PE image whose MZ header is at a page boundary below it
     and whose SizeOfImage covers it.  Outside the view's own module the
     addresses of the view are process addresses (with the debugger) or
-    addresses of the view."""
+    addresses of the view.  ``infer_base`` is passed to :func:`image_source`
+    for the view's own module."""
     if not isinstance(address, int) or not 0 <= address < 1 << 64:
         raise AdapterError(f"{address!r} is not an address")
     own: Optional[ImageSource] = None
     try:
-        own = image_source(bv)
+        own = image_source(bv, infer_base=infer_base)
     except AdapterError:
         own = None
     own_size = _image_size(bv, own) if own is not None else 0
@@ -836,9 +950,7 @@ def source_containing(bv: Any, address: int) -> tuple[ImageSource, int]:
                     raise AdapterError(f"{outside}; this view shows the module at {own.annotation_base:#x}")
                 return module_source(bv, module), address - module.base
     view = _controller_view(controller, bv) if controller is not None else bv
-    for start in _header_candidates(controller, address):
-        if _safe_read(view, start, 2) != b"MZ":
-            continue
+    for start in _mz_candidates(controller, view, address):
         header = _header_at(view, start)
         if header is None:
             continue
@@ -1063,17 +1175,44 @@ def _read_file(path: str, limit: int) -> bytes:
     return data
 
 
+_WINDOWS_ABSOLUTE = re.compile(r"^(?:[A-Za-z]:[\\/]|[\\/]{2})")
+"""A Windows drive or UNC path, absolute on every host (``os.path.isabs`` only
+knows them on Windows)."""
+
+
 def _spec_path(spec: ModuleSpec, base_dir: str) -> str:
     assert spec.path is not None
-    return spec.path if os.path.isabs(spec.path) else os.path.join(base_dir, spec.path)
+    if os.path.isabs(spec.path) or _WINDOWS_ABSOLUTE.match(spec.path):
+        return spec.path
+    return os.path.join(base_dir, spec.path)
 
 
-def exports_from_module_map_text(text: str, base_dir: str) -> tuple[list[ModuleExports], list[str]]:
+def _dll_file_problem(file_path: str) -> str:
+    """Why the DLL file a module map names cannot be read ("" when it can): it
+    must be a regular file (not a directory, FIFO or device, which could block
+    or never end) of at most :data:`MAX_DLL_FILE_SIZE` bytes."""
+    try:
+        info = os.stat(file_path)
+    except OSError as exc:
+        return str(exc.strerror or exc)
+    if not stat.S_ISREG(info.st_mode):
+        return "it is not a regular file"
+    if info.st_size > MAX_DLL_FILE_SIZE:
+        return f"it is larger than {MAX_DLL_FILE_SIZE} bytes"
+    return ""
+
+
+def exports_from_module_map_text(
+    text: str, base_dir: str, *, is_cancelled: Optional[CancelCallback] = None
+) -> tuple[list[ModuleExports], list[str]]:
     """Exports of the modules of a module map; relative DLL paths are relative
-    to ``base_dir``."""
+    to ``base_dir``.  ``is_cancelled()`` is polled before each module; a true
+    result raises :class:`.core.errors.Cancelled`."""
     specs = parse_module_map(text)
     results, notes = [], []
     for spec in specs:
+        if is_cancelled is not None and is_cancelled():
+            raise Cancelled("reading exports was cancelled")
         if spec.exports is not None:
             # Every name and ordinal of every address, so that forwarders of
             # other modules and import directories that use an alias or an
@@ -1096,6 +1235,10 @@ def exports_from_module_map_text(text: str, base_dir: str) -> tuple[list[ModuleE
             )
             continue
         file_path = _spec_path(spec, base_dir)
+        problem = _dll_file_problem(file_path)
+        if problem:
+            notes.append(f"the exports of {spec.name} could not be read from {file_path}: {problem}")
+            continue
         try:
             data = _read_file(file_path, MAX_DLL_FILE_SIZE)
             exported = parse_exports(data, base=spec.base, module_name=spec.name)
@@ -1105,7 +1248,9 @@ def exports_from_module_map_text(text: str, base_dir: str) -> tuple[list[ModuleE
     return results, notes
 
 
-def exports_from_module_map(path: str) -> tuple[list[ModuleExports], list[str]]:
+def exports_from_module_map(
+    path: str, *, is_cancelled: Optional[CancelCallback] = None
+) -> tuple[list[ModuleExports], list[str]]:
     """Exports of the modules listed in the module map at ``path``."""
     try:
         data = _read_file(path, MAX_MODULE_MAP_SIZE)
@@ -1115,7 +1260,7 @@ def exports_from_module_map(path: str) -> tuple[list[ModuleExports], list[str]]:
         text = data.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise ParseError(f"the module map is not UTF-8: {exc.reason}") from None
-    return exports_from_module_map_text(text, os.path.dirname(os.path.abspath(path)))
+    return exports_from_module_map_text(text, os.path.dirname(os.path.abspath(path)), is_cancelled=is_cancelled)
 
 
 def module_map_report(text: str, path: str) -> tuple[int, list[str], list[str]]:
@@ -1223,6 +1368,8 @@ _HEX_AFTER_EQUALS = re.compile(r"=\s*(?:0x)?([0-9a-fA-F][0-9a-fA-F`]*)")
 _PEB_LAYOUTS = ((8, 0x60, 0x68), (4, 0x30, 0x38))
 """(pointer size, offset of the PEB in the TEB, offset of ApiSetMap in the PEB)."""
 MAX_SCANNED_REGIONS = 0x10000
+MAX_SCHEMA_CANDIDATES = 8
+"""Most memory regions with an API set schema header that are parsed."""
 
 
 def _layouts(pointer_size: int) -> list[tuple[int, int, int]]:
@@ -1236,15 +1383,28 @@ def _pointer(view: Any, address: int, size: int) -> int:
     return int.from_bytes(raw, "little") if len(raw) == size else 0
 
 
-def _schema_at(view: Any, address: int, limit: int = MAX_API_SET_SIZE) -> Optional[dict[str, str]]:
-    """The API set schema at ``address`` of the process, or None."""
+def _schema_size(view: Any, address: int, limit: int = MAX_API_SET_SIZE) -> int:
+    """The size an API set schema header (version 6) at ``address`` of the
+    process gives, or 0 when there is none of a plausible size."""
     if not address:
-        return None
+        return 0
     head = _safe_read(view, address, 8)
     if len(head) < 8:
-        return None
+        return 0
     version, size = struct.unpack_from("<II", head)
     if version != 6 or not 28 <= size <= min(limit, MAX_API_SET_SIZE):
+        return 0
+    return size
+
+
+def _schema_at(view: Any, address: int, limit: int = MAX_API_SET_SIZE) -> Optional[dict[str, str]]:
+    """The API set schema at ``address`` of the process, or None."""
+    return _schema_of_size(view, address, _schema_size(view, address, limit))
+
+
+def _schema_of_size(view: Any, address: int, size: int) -> Optional[dict[str, str]]:
+    """The ``size``-byte API set schema at ``address`` (0: none), or None."""
+    if not size:
         return None
     data, missing = read_memory(view, address, size)
     if missing:
@@ -1298,12 +1458,15 @@ def _peb_from_backend(controller: Any) -> list[int]:
 
 def _schema_from_memory_map(controller: Any, view: Any, modules: Sequence[LoadedModule]) -> Optional[dict[str, str]]:
     """The API set schema found at the start of a read-only memory region of
-    the process that belongs to no module (where the system maps it)."""
+    the process that belongs to no module (where the system maps it).  At most
+    :data:`MAX_SCHEMA_CANDIDATES` regions that start with a schema header are
+    read and parsed: a process could map many crafted copies."""
     try:
         regions = list(controller.memory_map)
     except Exception:
         return None
     spans = [(module.base, module.base + module.size) for module in modules if module.size]
+    candidates = 0
     for region in regions[:MAX_SCANNED_REGIONS]:
         try:
             start, size = int(region.start), int(region.size)
@@ -1312,7 +1475,13 @@ def _schema_from_memory_map(controller: Any, view: Any, modules: Sequence[Loaded
             continue
         if size < 28 or executable or any(low < start + size and start < high for low, high in spans):
             continue
-        schema = _schema_at(view, start, size)
+        claimed = _schema_size(view, start, size)
+        if not claimed:
+            continue
+        candidates += 1
+        if candidates > MAX_SCHEMA_CANDIDATES:
+            break
+        schema = _schema_of_size(view, start, claimed)
         if schema:
             return schema
     return None
@@ -1381,9 +1550,9 @@ def collect_exports(
         text = load_text(bv, MODULE_MAP_KEY)
         if text is not None:
             base_dir = os.path.dirname(os.path.abspath(path)) if path else os.getcwd()
-            modules, notes = exports_from_module_map_text(text, base_dir)
+            modules, notes = exports_from_module_map_text(text, base_dir, is_cancelled=is_cancelled)
         elif path:
-            modules, notes = exports_from_module_map(path)
+            modules, notes = exports_from_module_map(path, is_cancelled=is_cancelled)
         else:
             collection.warnings.append(NO_EXPORTS_MESSAGE.replace("No export", "no export").rstrip("."))
             return collection
@@ -1429,10 +1598,7 @@ def _module_overrides(bv: Any) -> dict[str, dict[str, str]]:
     text = load_text(bv, MODULE_OVERRIDES_KEY)
     if text is None:
         return {}
-    try:
-        value = json.loads(text)
-    except ValueError:
-        return {}
+    value = _parse_json(text)
     table = value.get("modules") if isinstance(value, dict) else None
     if not isinstance(table, dict):
         return {}
@@ -1478,7 +1644,8 @@ def store_overrides(bv: Any, text: str, overrides: ImportOverrides, path: str) -
         return "this view's module"
     table = _module_overrides(bv)
     table[module_key(target)] = {"name": target, "path": path, "text": text}
-    store_text(bv, MODULE_OVERRIDES_KEY, json.dumps({"modules": table}, sort_keys=True))
+    document = {"format": MODULE_OVERRIDES_FORMAT, "version": METADATA_VERSION, "modules": table}
+    store_text(bv, MODULE_OVERRIDES_KEY, json.dumps(document, sort_keys=True))
     return target
 
 
@@ -1492,7 +1659,14 @@ def clear_overrides(bv: Any) -> int:
 
 
 def has_overrides(bv: Any) -> bool:
-    return "overrides" in load_state(bv) or load_text(bv, OVERRIDES_KEY) is not None or bool(_module_overrides(bv))
+    """True when any override document is stored (a presence check: nothing is
+    parsed, so it is cheap enough for a menu predicate and a damaged document
+    can still be cleared)."""
+    return (
+        "overrides" in load_state(bv)
+        or load_text(bv, OVERRIDES_KEY) is not None
+        or load_text(bv, MODULE_OVERRIDES_KEY) is not None
+    )
 
 
 def overridden_modules(bv: Any) -> list[str]:
@@ -1568,6 +1742,7 @@ def scan_view(
         progress("reading the image")
     image, dump_notes = dump_image(source, header, is_cancelled=is_cancelled)
     notes += dump_notes
+    source = _settle_into(notes, source, image, is_cancelled)
     if source.kind == "view" and options.fill_directories_from_disk:
         disk = _disk_header(bv)
         if disk is not None:
@@ -1624,8 +1799,13 @@ def rebuild_view(
     progress: Optional[ProgressCallback] = None,
     is_cancelled: Optional[CancelCallback] = None,
     inputs: Sequence[tuple[str, str]] = (),
+    require_import_directory: bool = False,
 ) -> RebuildResult:
-    """Dump the module, collect exports and rebuild a PE file.  ``oep`` is an RVA."""
+    """Dump the module, collect exports and rebuild a PE file.  ``oep`` is an RVA.
+
+    With ``require_import_directory`` (no export information is available) the
+    image must have an import directory with usable lookup tables, else
+    :data:`NO_EXPORTS_MESSAGE` is raised."""
     notes: list[str] = list(source.notes)
     header, header_notes = read_header(bv, source, header_source=header_source)
     notes += header_notes
@@ -1633,6 +1813,14 @@ def rebuild_view(
         progress("reading the image")
     image, dump_notes = dump_image(source, header, is_cancelled=is_cancelled)
     notes += dump_notes
+    if require_import_directory:
+        if not read_import_directory(image, header).descriptors:
+            raise AdapterError(NO_EXPORTS_MESSAGE)
+        notes.append(
+            "no export information is available (no debugger, no module map); only the import directory found "
+            "in memory is used"
+        )
+    source = _settle_into(notes, source, image, is_cancelled)
     collection: Optional[ExportCollection] = None
     if options.rebuild_imports:
         if progress:
@@ -1788,6 +1976,19 @@ def default_output_name(bv: Any, header: Optional[PEHeader] = None, source: Opti
     return f"{stem or 'module'}_rebuilt{extension}"
 
 
+def _discard_temporary(path: str) -> None:
+    """Remove the unfinished temporary file that write_output itself created
+    with ``tempfile.mkstemp`` in the same call (a missing file is ignored).
+
+    This is the plugin's only file deletion, allowlisted by name in
+    tests/test_structure.py.  It is called with nothing but that temporary
+    path: never with the output path or any other file the user owns."""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 def write_output(path: str, data: bytes) -> None:
     """Write ``data`` to ``path`` through a temporary file in the same directory,
     so a failure never leaves a truncated file behind."""
@@ -1803,8 +2004,5 @@ def write_output(path: str, data: bytes) -> None:
             stream.write(data)
         os.replace(temporary, target)
     except BaseException:
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
+        _discard_temporary(temporary)
         raise

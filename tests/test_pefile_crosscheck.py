@@ -15,6 +15,8 @@ from pe_rebuilder.core.pe_parser import parse_pe_header
 from pe_rebuilder.core.rebuild import RebuildOptions, rebuild_pe
 
 pefile = pytest.importorskip("pefile")
+SYSTEM_ROOT = os.environ.get("SystemRoot", r"C:\Windows")
+"""Read when the module is imported: during the tests SystemRoot points at an empty directory (conftest)."""
 
 
 def _pefile_imports(pe) -> list[tuple[int, str, str]]:
@@ -48,10 +50,11 @@ def test_rebuilt_files_parse_identically_in_pefile(pe32_plus, trim):
     assert not [warning for warning in pe.get_warnings() if "import" in warning.lower()]
 
 
+@pytest.mark.skipif(not os.environ.get("PE_REBUILDER_REAL_BINARIES"), reason="opt-in: parses uncontrolled system binaries")
 @pytest.mark.skipif(sys.platform != "win32", reason="needs the Windows system directory")
 @pytest.mark.parametrize("name", ["kernel32.dll", "ntdll.dll", "user32.dll", "kernelbase.dll", "notepad.exe"])
 def test_system_binaries_match_pefile(name):
-    path = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", name)
+    path = os.path.join(SYSTEM_ROOT, "System32", name)
     if not os.path.isfile(path):
         pytest.skip(f"{path} is missing")
     with open(path, "rb") as handle:

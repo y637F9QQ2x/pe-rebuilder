@@ -6,6 +6,20 @@ dumping an unpacked program: run it under the Binary Ninja debugger until it has
 unpacked itself, then write the module back out as a PE file whose imports the
 Windows loader can resolve again.
 
+## Installation
+
+- **Extension Manager:** `Plugins > Manage Extensions`, search for
+  `PE Rebuilder` and install it (once it is listed there).
+- **Manually:** clone or unpack this repository into the Binary Ninja user
+  plugin folder (`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
+
+  ```
+  git clone https://github.com/y637F9QQ2x/pe-rebuilder
+  ```
+
+Requires Binary Ninja build 10601 or newer with Python 3. There are no Python
+dependencies outside the standard library.
+
 ## Quick start
 
 All commands are in the **Plugins > PE Rebuilder** menu; they also appear in the
@@ -150,24 +164,26 @@ linkers), whose IAT then holds addresses the loader cannot read as names.
 
 ## Commands
 
+Every command is in the **Plugins > PE Rebuilder** menu:
+
 | Command | What it does |
 |---|---|
-| Rebuild PE... | Dump the module, rebuild its imports and save the PE file. |
-| Rebuild PE with Entry Point Here... | The same, with the selected address as entry point. The entry point is remembered for later rebuilds of this file. On an address inside another module of the process or a PE image mapped by hand, that one is rebuilt (nothing is remembered). |
-| Rebuild PE with Current IP as Entry Point... | The same, with the debugger's instruction pointer as entry point (remembered too). When the instruction pointer is in another module or image, it asks whether to rebuild that one. |
-| Rebuild Module... | Pick any module of the debugged process and its entry point, and rebuild it. |
-| Rebuild PE at Address... | Rebuild the PE image whose MZ header is at an address (process memory with the debugger, otherwise this view), for example one a reflective loader mapped. It asks for the entry point and, without the debugger, for the address the image was loaded at (offering the one its relocated pointers show and the ImageBase in its headers). |
-| Dump Image Without Rebuilding Imports... | Only the layout conversion; the import directory stays as it is in memory. |
-| Scan IAT | Show which slots a rebuild would import, from which source, and everything that was rejected or could not be resolved. |
-| Scan IAT in Selection | The same for the selected range only (a manual IAT); every hit in it is trusted. The module or PE image that contains the selection is scanned. |
-| Scan Module IAT... / Scan IAT at Address... | Scan IAT for a module of the debugged process or a PE image at an address. |
-| Save Last Scan as Import Overrides... | Write the last scan's slots (and, for reference, the unresolved ones) as an editable override file; for another module it names that module. |
-| Load Import Overrides... / Clear Import Overrides | Apply an override file to later rebuilds and scans of the module it names (this view's module when it names none). |
-| Annotate IAT Slots | Give every slot found an `ImportAddressSymbol` named after its function (ordinals as `<module>_Ordinal_<n>`) and add `IAT: <module>!<function>` to its comment (a comment you wrote is kept). One undo step. |
-| Set Module Base... / Clear Module Base | Set (or go back to detecting) the address this view's module was loaded at. |
-| Clear Remembered Entry Point | Forget the entry point picked earlier, so Rebuild PE uses the header's again. |
-| Load Module Map... / Clear Module Map | Use a module map for export information when no debugger is connected. |
-| Save Module Map from Debugger... | Save the debugged process's modules and their exports as a module map. |
+| Plugins > PE Rebuilder > Rebuild PE... | Dump the module, rebuild its imports and save the PE file. |
+| Plugins > PE Rebuilder > Rebuild PE with Entry Point Here... | The same, with the selected address as entry point. The entry point is remembered for later rebuilds of this file once the file was written. On an address inside another module of the process or a PE image mapped by hand, that one is rebuilt (nothing is remembered). |
+| Plugins > PE Rebuilder > Rebuild PE with Current IP as Entry Point... | The same, with the debugger's instruction pointer as entry point (remembered too). When the instruction pointer is in another module or image, it asks whether to rebuild that one. |
+| Plugins > PE Rebuilder > Rebuild Module... | Pick any module of the debugged process and its entry point, and rebuild it. |
+| Plugins > PE Rebuilder > Rebuild PE at Address... | Rebuild the PE image whose MZ header is at an address (process memory with the debugger, otherwise this view), for example one a reflective loader mapped. It asks for the entry point and, without the debugger, for the address the image was loaded at (offering the one its relocated pointers show and the ImageBase in its headers). |
+| Plugins > PE Rebuilder > Dump Image Without Rebuilding Imports... | Only the layout conversion; the import directory stays as it is in memory. |
+| Plugins > PE Rebuilder > Scan IAT | Show which slots a rebuild would import, from which source, and everything that was rejected or could not be resolved. |
+| Plugins > PE Rebuilder > Scan IAT in Selection | The same for the selected range only (a manual IAT); every hit in it is trusted. The module or PE image that contains the selection is scanned. |
+| Plugins > PE Rebuilder > Scan Module IAT... / Scan IAT at Address... | Scan IAT for a module of the debugged process or a PE image at an address. |
+| Plugins > PE Rebuilder > Save Last Scan as Import Overrides... | Write the last scan's slots (and, for reference, the unresolved ones) as an editable override file; for another module it names that module. |
+| Plugins > PE Rebuilder > Load Import Overrides... / Clear Import Overrides | Apply an override file to later rebuilds and scans of the module it names (this view's module when it names none). |
+| Plugins > PE Rebuilder > Annotate IAT Slots | Give every slot found an `ImportAddressSymbol` named after its function (ordinals as `<module>_Ordinal_<n>`) and add `IAT: <module>!<function>` to its comment (a comment you wrote is kept). One undo step. |
+| Plugins > PE Rebuilder > Set Module Base... / Clear Module Base | Set (or go back to detecting) the address this view's module was loaded at. |
+| Plugins > PE Rebuilder > Clear Remembered Entry Point | Forget the entry point picked earlier, so Rebuild PE uses the header's again. |
+| Plugins > PE Rebuilder > Load Module Map... / Clear Module Map | Use a module map for export information when no debugger is connected. |
+| Plugins > PE Rebuilder > Save Module Map from Debugger... | Save the debugged process's modules and their exports as a module map. |
 
 Reports open in the view they were run from; addresses in them are links that
 navigate there. When the view's addresses differ from the process addresses (a
@@ -237,7 +253,9 @@ of every name and ordinal the module exports there, the preferred one first;
 to the address of the function they lead to (also a name or a list); `hints`
 gives the hint of each export name (its index in the export name table), which
 the rebuilt hint/name entries use; `path` is used only when `exports` is absent
-(relative paths are relative to the map file); `size` is the module's
+(relative paths are relative to the map file; Windows paths such as
+`C:\Windows\...` stay absolute on every system; it must name a regular file of at
+most 256 MiB); `size` is the module's
 SizeOfImage. Version 1 maps (exactly one of `path` and `exports`) and version 2
 maps (one name per address, no `hints`) are still read. *Save Module Map from
 Debugger...* embeds the exports read from process memory, with their hints and
@@ -273,29 +291,31 @@ own override file; Clear Import Overrides forgets all of them.
 
 ## Settings
 
-| Setting | Default | Meaning |
-|---|---|---|
-| `pe_rebuilder.useImportDirectory` | on | Use the import directory found in memory. |
-| `pe_rebuilder.traceStubs` | on | Follow redirection stubs to the export they lead to. |
-| `pe_rebuilder.requireCodeReferences` | on | Import a lone hit only when code reads it. |
-| `pe_rebuilder.delayImports` | `keep` | `keep` delay-loaded DLLs delay-loaded, or `import` them normally. |
-| `pe_rebuilder.relocations` | `auto` | `auto` removes the relocations only when they are unusable; `keep` or `strip` always. Removing them also sets RELOCS_STRIPPED and clears DYNAMIC_BASE. |
-| `pe_rebuilder.tlsCallbacks` | `keep` | `keep`, `outside-entry-section` (remove callbacks outside the entry point's section) or `clear`. |
-| `pe_rebuilder.resetSecurityCookie` | on | Reset the `/GS` cookie to its default value. |
-| `pe_rebuilder.restoreCfgPointers` | on | Point CFG pointers that hold run-time addresses at stubs in the image. |
-| `pe_rebuilder.extendVirtualSize` | on | Keep non-zero bytes after a section's VirtualSize. |
-| `pe_rebuilder.appendOverlay` | on | Append the overlay of the file on disk. |
-| `pe_rebuilder.headerSource` | `auto` | `auto` (memory, or disk when damaged), `memory` or `disk`. |
-| `pe_rebuilder.fillDirectoriesFromDisk` | on | Fill data directories that are empty in memory from the headers on disk. |
-| `pe_rebuilder.useApiSetSchema` | on | Resolve API set forwarders with the API set schema. |
-| `pe_rebuilder.embedModuleMapExports` | on | Store exports in saved module maps instead of only paths. |
-| `pe_rebuilder.resolveForwarders` | on | Follow forwarded exports when attributing IAT slots. |
-| `pe_rebuilder.trimTrailingZeros` | off | Drop the zero bytes at the end of each section's file data. |
-| `pe_rebuilder.clearDynamicBase` | off | Clear DYNAMIC_BASE so Windows loads the file at the address it was dumped from. |
-| `pe_rebuilder.repairHeaders` | on | Repair damaged alignments and section tables (sort, merge entries that start at the same address, drop entries at RVA 0, fix sizes). |
-| `pe_rebuilder.iatMaxGap` | 1 | Slots that may separate two hits of one IAT run. |
-| `pe_rebuilder.iatMinRun` | 1 | Runs with fewer resolved slots are ignored. |
-| `pe_rebuilder.importSectionName` | `.imports` | Name of the new import section (1 to 8 Latin-1 characters). |
+The settings are in the **PE Rebuilder** group of Binary Ninja's settings.
+
+| Setting | Title | Default | Meaning |
+|---|---|---|---|
+| `pe_rebuilder.useImportDirectory` | Use the Import Directory in Memory | on | Use the import directory found in memory. |
+| `pe_rebuilder.traceStubs` | Trace Redirection Stubs | on | Follow redirection stubs to the export they lead to. |
+| `pe_rebuilder.requireCodeReferences` | Isolated Hits Need Code References | on | Import a lone hit only when code reads it. |
+| `pe_rebuilder.delayImports` | Delay-Load Imports | `keep` | `keep` delay-loaded DLLs delay-loaded, or `import` them normally. |
+| `pe_rebuilder.relocations` | Base Relocations | `auto` | `auto` removes the relocations only when they are unusable; `keep` or `strip` always. Removing them also sets RELOCS_STRIPPED and clears DYNAMIC_BASE. |
+| `pe_rebuilder.tlsCallbacks` | TLS Callbacks | `keep` | `keep`, `outside-entry-section` (remove callbacks outside the entry point's section) or `clear`. |
+| `pe_rebuilder.resetSecurityCookie` | Reset the Security Cookie | on | Reset the `/GS` cookie to its default value. |
+| `pe_rebuilder.restoreCfgPointers` | Restore CFG Pointers | on | Point CFG pointers that hold run-time addresses at stubs in the image. |
+| `pe_rebuilder.extendVirtualSize` | Keep Data After VirtualSize | on | Keep non-zero bytes after a section's VirtualSize. |
+| `pe_rebuilder.appendOverlay` | Append Overlay | on | Append the overlay of the file on disk. |
+| `pe_rebuilder.headerSource` | Header Source | `auto` | `auto` (memory, or disk when damaged), `memory` or `disk`. |
+| `pe_rebuilder.fillDirectoriesFromDisk` | Fill Directories from Disk | on | Fill data directories that are empty in memory from the headers on disk. |
+| `pe_rebuilder.useApiSetSchema` | Use the API Set Schema | on | Resolve API set forwarders with the API set schema. |
+| `pe_rebuilder.embedModuleMapExports` | Embed Exports in Module Maps | on | Store exports in saved module maps instead of only paths. |
+| `pe_rebuilder.resolveForwarders` | Resolve Forwarded Exports | on | Follow forwarded exports when attributing IAT slots. |
+| `pe_rebuilder.trimTrailingZeros` | Trim Trailing Zeros | off | Drop the zero bytes at the end of each section's file data. |
+| `pe_rebuilder.clearDynamicBase` | Clear DYNAMIC_BASE | off | Clear DYNAMIC_BASE so Windows loads the file at the address it was dumped from. |
+| `pe_rebuilder.repairHeaders` | Repair Damaged Headers | on | Repair damaged alignments and section tables (sort, merge entries that start at the same address, drop entries at RVA 0, fix sizes). |
+| `pe_rebuilder.iatMaxGap` | IAT Maximum Gap | 1 | Slots that may separate two hits of one IAT run. |
+| `pe_rebuilder.iatMinRun` | IAT Minimum Run Length | 1 | Runs with fewer resolved slots are ignored. |
+| `pe_rebuilder.importSectionName` | Import Section Name | `.imports` | Name of the new import section (1 to 8 Latin-1 characters). |
 
 An invalid setting value falls back to its default, with a note in the log and
 in the report.
@@ -339,25 +359,83 @@ dependencies and is tested with pytest:
 * synthetic PE32 and PE32+ files built by an independent test helper, mapped,
   "packed" (import directory wiped, slots hooked or redirected through stubs,
   delay-load slots bound), rebuilt and parsed back;
-* known-answer checksum values produced by `CheckSumMappedFile` (imagehlp.dll);
-* on Windows: the real loader loads a test DLL, the test dumps it from memory,
-  wipes its imports (or redirects every IAT slot to stubs in private memory, or
-  hooks a slot), rebuilds it and loads the result, and every IAT slot must hold
-  the address `GetProcAddress` returns; system DLL exports parsed from memory are
-  compared with `GetProcAddress`; forwarded COM functions are attributed to
-  ole32; the API set schema of the system is parsed;
-* cross-checks with [pefile](https://github.com/erocarrera/pefile) when it is
-  installed;
+* known-answer checksum values produced by `CheckSumMappedFile` (imagehlp.dll),
+  and on Windows the live function for random inputs;
+* opt-in, on Windows (`PE_REBUILDER_REAL_BINARIES=1`, see below): the real loader
+  loads a test DLL, the test dumps it from memory, wipes its imports (or
+  redirects every IAT slot to stubs in private memory, or hooks a slot),
+  rebuilds it and loads the result, and every IAT slot must hold the address
+  `GetProcAddress` returns; system DLL exports parsed from memory are compared
+  with `GetProcAddress`; forwarded COM functions are attributed to ole32; the
+  API set schema and the checksums of the system DLLs are checked;
+* cross-checks of rebuilt synthetic files with
+  [pefile](https://github.com/erocarrera/pefile) when it is installed (and, opt-in,
+  of system binaries);
 * seeded fuzzing (at least 2000 iterations per parser) that only accepts the
   plugin's own error types on malformed input;
 * the plugin commands against a fake Binary Ninja API and debugger.
 
+## Prior art
+
+Dumping a module and rebuilding its import directory from the IAT is
+long-established practice, made widely known by the tools below. PE Rebuilder
+is a modest, independent helper that follows the same ideas inside Binary Ninja
+and its debugger, and it covers only part of what these tools do. Sincere
+thanks to their authors:
+
+- [Scylla](https://github.com/NtQuery/Scylla) by NtQuery (GPL-3.0; also
+  maintained as [x64dbg/Scylla](https://github.com/x64dbg/Scylla)) dumps a
+  module of a running process, searches its IAT and rebuilds the import
+  directory. It has many features this extension does not, such as support
+  for ImpREC plugins.
+- ImpREC (Import REConstructor) by MackT (closed-source freeware) is the
+  classic Windows import reconstructor. Following a redirected IAT slot through
+  small stubs to the function it reaches is the idea its tracers made familiar;
+  the tracer here only decodes a few fixed stub forms.
+- [pe-sieve](https://github.com/hasherezade/pe-sieve) by hasherezade
+  (BSD-2-Clause) finds modified and implanted PE modules in a process and dumps
+  them with their imports recovered.
+
+No code from these projects is used; this implementation follows the public
+[PE Format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
+(PE/COFF) documentation. The stubs are decoded from the instruction encodings in
+the Intel and AMD architecture manuals, and the API set schema, which Microsoft
+does not document, is read with the layout known from public research.
+PE Rebuilder is not affiliated with or endorsed by these projects or their
+authors.
+
+Thanks also to [pefile](https://github.com/erocarrera/pefile) by Ero Carrera
+(MIT): when it is installed, the optional cross-check tests use it as an
+independent second opinion on the rebuilt files. It is not bundled, and the
+extension does not need it.
+
 ## Development
 
+The core in `pe_rebuilder/core/` uses only the Python standard library. The
+tests replace Binary Ninja with a stub of its Python API
+(`tests/fake_binaryninja`), so no Binary Ninja installation is needed. CI runs,
+on Windows, Linux and macOS with Python 3.10 to 3.13:
+
 ```
-python -m pytest tests/
+python -m pip install pytest "coverage[toml]"
+python -m coverage run -m pytest tests/ -v
+python -m coverage report
 ```
+
+`coverage report` fails below 90% line and branch coverage of the core.
+
+| Environment variable | Effect |
+|---|---|
+| `PE_REBUILDER_REAL_BINARIES=1` | Also run the tests that parse the system DLLs of this computer and load DLLs with the Windows loader (Windows only; the results depend on the Windows build). |
+| `BN_PYTHON_API=<dir>` | The directory that contains Binary Ninja's `binaryninja/` Python sources, for the fake API conformance test (found automatically in the usual install locations; skipped when there is none). |
+
+The pefile cross-checks run when `pefile` is installed (`python -m pip install pefile`).
 
 ## License
 
-MIT License, Copyright (c) 2026 Kazuma Matsumoto. See [LICENSE](LICENSE).
+`.github/workflows/release.yml` is the release workflow of Vector35's
+[sample_plugin](https://github.com/Vector35/sample_plugin) (MIT), copied
+unmodified, as its header invites plugin authors to do; with thanks to
+Vector35.
+
+MIT, see [LICENSE](LICENSE).

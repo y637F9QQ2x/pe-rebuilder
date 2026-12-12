@@ -30,6 +30,10 @@ from .errors import ParseError
 
 __all__ = ["checksum_field_offset", "ones_complement_fold", "pe_checksum", "word_sum"]
 
+SUM_CHUNK = 1 << 20
+"""Bytes summed per C-level call (even), so a large file does not hold the GIL
+for the whole sum."""
+
 
 def word_sum(data: Buffer) -> int:
     """Plain integer sum of the little-endian 16-bit words of ``data`` (an odd
@@ -37,11 +41,14 @@ def word_sum(data: Buffer) -> int:
     blob = bytes(data)
     if len(blob) % 2:
         blob += b"\x00"
-    words = array.array("H")
-    words.frombytes(blob)
-    if sys.byteorder != "little":  # pragma: no cover - big-endian hosts
-        words.byteswap()
-    return sum(words)
+    total = 0
+    for offset in range(0, len(blob), SUM_CHUNK):
+        words = array.array("H")
+        words.frombytes(blob[offset : offset + SUM_CHUNK])
+        if sys.byteorder != "little":  # pragma: no cover - big-endian hosts
+            words.byteswap()
+        total += sum(words)
+    return total
 
 
 def ones_complement_fold(total: int) -> int:

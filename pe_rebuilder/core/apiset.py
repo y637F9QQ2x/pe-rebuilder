@@ -28,6 +28,7 @@ from .pe_parser import effective_raw_offset, parse_pe_header
 __all__ = [
     "API_SET_PREFIXES",
     "MAX_API_SET_ENTRIES",
+    "MAX_API_SET_VALUES",
     "api_set_key",
     "is_api_set_name",
     "parse_api_set_schema",
@@ -36,6 +37,9 @@ __all__ = [
 
 API_SET_PREFIXES = ("api-ms-", "ext-ms-")
 MAX_API_SET_ENTRIES = 0x10000
+MAX_API_SET_VALUES = 4 * MAX_API_SET_ENTRIES
+"""Most host entries (values) of all contracts together; real schemas have a
+few thousand."""
 _MAX_VALUES = 64
 _MAX_STRING_BYTES = 1024
 _NAMESPACE = struct.Struct("<7I")
@@ -83,6 +87,7 @@ def parse_api_set_schema(data: Buffer) -> dict[str, str]:
         raise ParseError(f"the API set schema lists {count} contracts; the limit is {MAX_API_SET_ENTRIES}")
     reader = ByteReader(reader.bytes_at(0, size))
     result: dict[str, str] = {}
+    total_values = 0
     for index in range(count):
         _eflags, name_offset, name_length, hashed_length, value_offset, value_count = reader.unpack(
             _ENTRY, entry_offset + index * _ENTRY.size
@@ -91,6 +96,9 @@ def parse_api_set_schema(data: Buffer) -> dict[str, str]:
         hashed = _utf16(reader, name_offset, hashed_length) if 0 < hashed_length <= name_length else name
         if value_count > _MAX_VALUES:
             raise ParseError(f"API set contract {name!r} has {value_count} hosts; the limit is {_MAX_VALUES}")
+        total_values += value_count
+        if total_values > MAX_API_SET_VALUES:
+            raise ParseError(f"the API set schema lists more than {MAX_API_SET_VALUES} hosts")
         default = ""
         first = ""
         for position in range(value_count):

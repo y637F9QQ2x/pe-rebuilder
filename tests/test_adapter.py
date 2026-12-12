@@ -28,7 +28,7 @@ def _debug_modules(process):
         debugger.DebugModule(MAIN_PATH, "packed.exe", process.main_base, process.main.size_of_image)
     ]
     for dll, (built, base, _) in process.dlls.items():
-        modules.append(debugger.DebugModule(f"C:\\Windows\\System32\\{dll}", dll, base, built.size_of_image))
+        modules.append(debugger.DebugModule(f"Z:\\nonexistent\\System32\\{dll}", dll, base, built.size_of_image))
     return modules
 
 
@@ -100,7 +100,9 @@ def test_state_round_trip_and_damage():
         "base": 0x7FF600000000,
         "module_map": "C:\\m.json",
     }
-    assert json.loads(view.metadata_store[adapter.STATE_KEY]) == {"base": "0x7ff600000000", "module_map": "C:\\m.json"}
+    assert json.loads(view.metadata_store[adapter.STATE_KEY]) == {
+        "format": "pe-rebuilder-state", "version": 1, "base": "0x7ff600000000", "module_map": "C:\\m.json",
+    }
     adapter.save_state(view, oep=0x1234, module_map=None)
     assert adapter.load_state(view) == {"base": 0x7FF600000000, "oep": 0x1234}
     for damaged in (5, "not json", json.dumps([1]), json.dumps({"base": "zz", "oep": "0x" + "f" * 17, "module_map": 3})):

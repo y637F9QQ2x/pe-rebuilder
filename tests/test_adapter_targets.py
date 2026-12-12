@@ -27,7 +27,7 @@ SCHEMA_AT = 0x7FF7_F000_2000
 def _modules(process):
     modules = [debugger.DebugModule(MAIN_PATH, "packed.exe", process.main_base, process.main.size_of_image)]
     for dll, (built, base, _) in process.dlls.items():
-        modules.append(debugger.DebugModule(f"C:\\Windows\\System32\\{dll}", dll, base, built.size_of_image))
+        modules.append(debugger.DebugModule(f"Z:\\nonexistent\\System32\\{dll}", dll, base, built.size_of_image))
     return modules
 
 

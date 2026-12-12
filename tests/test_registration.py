@@ -91,6 +91,32 @@ def test_missing_binaryninja_is_tolerated(package_name, monkeypatch):
     assert bn.PluginCommand.registered == []
 
 
+def test_other_import_errors_are_not_hidden(package_name, monkeypatch):
+    """A broken import inside the plugin must surface, not make the plugin
+    silently disappear."""
+    monkeypatch.setitem(sys.modules, f"{package_name}.pe_rebuilder.core.rebuild", None)
+    with pytest.raises(ImportError):
+        _load_root(package_name)
+    assert bn.PluginCommand.registered == []
+
+
+def test_a_second_copy_registers_without_warnings():
+    """Two copies of the plugin in one process (an installed one and a clone,
+    or a reload under another name) share the settings: the second copy's
+    registration finds them already there and logs no warning."""
+    first, second = ("installed_" + uuid.uuid4().hex[:12] for _ in range(2))
+    try:
+        _load_root(first)
+        schema = dict(bn.Settings.schema)
+        _load_root(second)
+        assert bn.Settings.schema == schema and set(schema) == {key for key, _ in _plugin(second).SETTINGS}
+        assert not bn.log.find("warn", "could not register setting")
+        assert _plugin(first)._REGISTERED is True and _plugin(second)._REGISTERED is True
+    finally:
+        for key in [key for key in sys.modules if key.split(".")[0] in (first, second)]:
+            del sys.modules[key]
+
+
 def test_settings_schema_is_valid(package_name):
     _load_root(package_name)
     for key, properties in bn.Settings.schema.items():

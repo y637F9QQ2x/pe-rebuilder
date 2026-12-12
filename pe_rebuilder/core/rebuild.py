@@ -472,9 +472,13 @@ def rebuild_pe(
     patches: list[tuple[int, bytes]] = []
 
     # ---- run-time state in the headers' data structures
-    relocations = analyze_relocations(blob, header, base)
+    relocations = analyze_relocations(blob, header, base, is_cancelled=is_cancelled)
     load_config = read_load_config(blob, header, base)
-    stubs = find_nop_stubs(blob, header) if opts.restore_cfg_pointers and load_config.runtime_cfg_slots else None
+    stubs = (
+        find_nop_stubs(blob, header, is_cancelled=is_cancelled)
+        if opts.restore_cfg_pointers and load_config.runtime_cfg_slots
+        else None
+    )
     config_patches, cfg_restored, cfg_missing = load_config_patches(
         load_config, size, base, reset_cookie=opts.reset_security_cookie, stubs=stubs
     )
@@ -572,7 +576,7 @@ def rebuild_pe(
     # ---- relocations
     inferred_base: Optional[int] = None
     if relocations.mismatched and not relocations.fatal:
-        found = infer_load_base(blob, header, preferred=base)
+        found = infer_load_base(blob, header, preferred=base, is_cancelled=is_cancelled)
         if found is not None and found != base:
             inferred_base = found
     if inferred_base is not None:

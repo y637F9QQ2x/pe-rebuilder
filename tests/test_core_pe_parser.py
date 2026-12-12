@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import random
 import struct
+from dataclasses import replace
 
 import pytest
 
@@ -165,3 +167,46 @@ def test_headers_beyond_the_buffer_are_clipped():
     assert header.raw_headers == data[:0x300]
     huge = _patched(data, 0x98 + 60, "<I", 0xFFFFFFFF)
     assert parse_pe_header(huge).raw_headers == huge[: len(huge)]
+
+
+def random_sections(rng, count=None):
+    """A random section table: unsorted, overlapping, empty sections, sizes
+    from VirtualSize or SizeOfRawData, odd addresses."""
+    sections = []
+    for index in range(rng.randrange(0, 12) if count is None else count):
+        vaddr = rng.choice((0, 0x1000, 0x2000, 0x3000, rng.randrange(0, 0x8000), rng.randrange(0, 0x8000) & ~0xFFF))
+        vsize = rng.choice((0, 0, 1, 0x10, 0x800, 0x1000, 0x1800, rng.randrange(0, 0x6000)))
+        raw_size = rng.choice((0, 0x200, rng.randrange(0, 0x3000)))
+        sections.append(Section(f"s{index}", vaddr, vsize, 0x400, raw_size, 0))
+    return sections
+
+
+def probe_rvas(rng, sections):
+    """RVAs at and next to every section start and end, and random ones."""
+    rvas = {-1, 0, 1, 0xFFFFFFFF, 1 << 40}
+    for section in sections:
+        for edge in (section.vaddr, section.vaddr + section.virtual_extent, section.vaddr + section.vsize):
+            rvas.update((edge - 1, edge, edge + 1))
+    rvas.update(rng.randrange(0, 0x10000) for _ in range(20))
+    return sorted(rvas)
+
+
+def test_section_lookup_equals_the_linear_scan():
+    """The binary-search index answers exactly like a walk over the table:
+    the first section, in table order, whose virtual extent holds the RVA."""
+    rng = random.Random(42)
+    sample = parse_pe_header(_sample().data)
+    for _ in range(2000):
+        header = replace(sample, sections=random_sections(rng))
+        for rva in probe_rvas(rng, header.sections):
+            expected = next((section for section in header.sections if section.contains_rva(rva)), None)
+            assert header.section_for_rva(rva) is expected, (header.sections, rva)
+
+
+def test_the_section_index_follows_replace():
+    header = parse_pe_header(_sample().data)
+    first = header.section_for_rva(header.sections[0].vaddr)
+    moved = replace(header, sections=[replace(header.sections[0], vaddr=0x9000)] + header.sections[1:])
+    assert first is header.sections[0] and moved.section_for_rva(header.sections[0].vaddr) is None
+    assert moved.section_for_rva(0x9000) is moved.sections[0] and header.section_for_rva(0x9000) is None
+    assert replace(header, sections=[]).section_for_rva(0x1000) is None

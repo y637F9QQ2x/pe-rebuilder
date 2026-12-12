@@ -248,6 +248,32 @@ def test_repair_leaves_unfixable_layouts_to_the_writer():
         rebuild_pe(map_pe(build_pe(sections=[SectionSpec(".text", b"\xC3", 0, SCN_CODE)]).data), header=repaired)
 
 
+def test_an_iat_slot_in_the_alignment_padding_is_covered_by_the_section():
+    """A slot after a section's VirtualSize but inside its aligned extent is
+    mapped and filled by the loader; the rebuilt section's VirtualSize grows to
+    cover it, so the rebuild (and its self-check) succeeds."""
+    import json
+
+    from _images import Image
+    from pe_rebuilder.core.overrides import parse_import_overrides
+
+    image = Image(data=0x100)  # .data: VirtualSize 0x100, aligned to 0x1000
+    data = image.rva[".data"]
+    slot = data + 0x800
+    assert image.read_pointer(slot) == 0
+    overrides = parse_import_overrides(json.dumps(
+        {"format": "pe-rebuilder-import-overrides", "version": 1, "slots": {f"{slot:#x}": "KERNEL32.dll!CreateFileW"}}
+    ))
+    result = rebuild_pe(image.bytes(), None, image.base, overrides=overrides)
+    assert [(entry.rva, entry.module, entry.name) for entry in parse_imports(result.data, result.header)] == [
+        (slot, "KERNEL32.dll", "CreateFileW")
+    ]
+    section = next(section for section in result.header.sections if section.name == ".data")
+    assert section.vaddr == data and section.vsize >= 0x800 + 8 and section.vsize <= 0x1000
+    assert result.header.section_for_rva(slot) == section
+    assert any("VirtualSize of section(s) .data was extended" in note for note in result.warnings)
+
+
 def test_section_beyond_the_image_is_kept():
     header = _header()
     text, data = header.sections

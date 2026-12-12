@@ -115,57 +115,85 @@ def test_fuzz_layout_conversion():
                 assert header.checksum == pe_checksum(rebuilt)
 
 
-def test_fuzz_import_parsers():
-    rng = random.Random(42)
-    seeds = _seeds()[:2]
-    table = build_import_table(
+def _import_table():
+    return build_import_table(
         [IATEntry(0x2000 + 8 * index, "k.dll" if index < 3 else "u.dll", f"F{index}" if index != 1 else "#9")
          for index in range(6)],
         0x6000,
     )
-    for iteration in range(ITERATIONS):
-        if iteration % 2:
-            data = mutate(rng, table.data, hot=0x100)
-            space = RegionSpace([(0x6000, len(data), data)])
-            result = _expect_ok_or_ours(parse_import_directory, space, 0x6000, rng.choice((4, 8)))
-            if result is not None:
-                assert all(isinstance(entry, IATEntry) and entry.module for entry in result)
-            _expect_ok_or_ours(describe_import_section, data, 0x6000, 8)
-        else:
-            data = mutate(rng, rng.choice(seeds), hot=0x1000)
-            _expect_ok_or_ours(parse_imports, data)
-            _expect_ok_or_ours(parse_imports, data, mapped=True)
 
 
-def test_fuzz_export_parsers():
+def test_fuzz_import_directory_parser():
     rng = random.Random(42)
-    seed = _seeds()[2]
-    image = load_like_windows(
+    table = _import_table()
+    for _ in range(ITERATIONS):
+        data = mutate(rng, table.data, hot=0x100)
+        space = RegionSpace([(0x6000, len(data), data)])
+        result = _expect_ok_or_ours(parse_import_directory, space, 0x6000, rng.choice((4, 8)))
+        if result is not None:
+            assert all(isinstance(entry, IATEntry) and entry.module for entry in result)
+
+
+def test_fuzz_import_section_description():
+    rng = random.Random(42)
+    table = _import_table()
+    for _ in range(ITERATIONS):
+        _expect_ok_or_ours(describe_import_section, mutate(rng, table.data, hot=0x100), 0x6000, 8)
+
+
+def test_fuzz_imports_of_files_and_images():
+    rng = random.Random(42)
+    seeds = _seeds()[:2]
+    for _ in range(ITERATIONS):
+        data = mutate(rng, rng.choice(seeds), hot=0x1000)
+        _expect_ok_or_ours(parse_imports, data)
+        _expect_ok_or_ours(parse_imports, data, mapped=True)
+
+
+def _export_image() -> bytes:
+    return load_like_windows(
         build_pe(dll=True, sections=[SectionSpec(".text", b"\xC3" * 0x20, 0, SCN_CODE)],
                  exports=[("A", 0x1000), ("B", 0x1008), ("C", 0)], forwarders={"C": "K.A"}, export_name="x.dll")
     )
-    for iteration in range(ITERATIONS):
-        if iteration % 3 == 0:
-            data = mutate(rng, image, hot=len(image))
-            base = 0x10000000
 
-            def read(address, size, blob=data):
-                offset = address - base
-                return blob[offset : offset + size] if offset >= 0 else b""
 
-            module = _expect_ok_or_ours(parse_exports_from_memory, read, base, size_limit=len(data) + 1)
-        elif iteration % 3 == 1:
-            module = _expect_ok_or_ours(parse_exports, mutate(rng, seed, hot=len(seed)), base=0x10000000)
-        else:
-            data = mutate(rng, image[0x2000:0x3000], hot=0x200)
-            space = RegionSpace([(0x2000, len(data), data)])
-            module = _expect_ok_or_ours(
-                parse_export_directory, space, rng.choice((0, 0x10000000, (1 << 64) - 0x1000)),
-                DataDirectory(0x2000, rng.choice((0x40, 0x100, 0x1000)))
-            )
-        if module is not None:
-            assert len(module.exports) <= 0x10000
-            build_export_map([module])
+def _check_module(module) -> None:
+    if module is not None:
+        assert len(module.exports) <= 0x10000
+        build_export_map([module])
+
+
+def test_fuzz_exports_from_memory():
+    rng = random.Random(42)
+    image = _export_image()
+    base = 0x10000000
+    for _ in range(ITERATIONS):
+        data = mutate(rng, image, hot=len(image))
+
+        def read(address, size, blob=data):
+            offset = address - base
+            return blob[offset : offset + size] if offset >= 0 else b""
+
+        _check_module(_expect_ok_or_ours(parse_exports_from_memory, read, base, size_limit=len(data) + 1))
+
+
+def test_fuzz_exports_of_files():
+    rng = random.Random(42)
+    seed = _seeds()[2]
+    for _ in range(ITERATIONS):
+        _check_module(_expect_ok_or_ours(parse_exports, mutate(rng, seed, hot=len(seed)), base=0x10000000))
+
+
+def test_fuzz_export_directory_parser():
+    rng = random.Random(42)
+    image = _export_image()
+    for _ in range(ITERATIONS):
+        data = mutate(rng, image[0x2000:0x3000], hot=0x200)
+        space = RegionSpace([(0x2000, len(data), data)])
+        _check_module(_expect_ok_or_ours(
+            parse_export_directory, space, rng.choice((0, 0x10000000, (1 << 64) - 0x1000)),
+            DataDirectory(0x2000, rng.choice((0x40, 0x100, 0x1000)))
+        ))
 
 
 def test_fuzz_callback_space():
@@ -281,7 +309,7 @@ def test_fuzz_import_builder_round_trip(seed):
         assert struct.unpack_from("<5I", table.data, 20 * len(table.descriptors)) == (0, 0, 0, 0, 0)
 
 
-# ------------------------------------------------- parsers added in version 1.1
+# ------------------------------------- delay-load, TLS/load-config, API set and override parsers
 
 
 def _directory_seeds():
@@ -301,8 +329,9 @@ def test_fuzz_in_memory_directories_never_raise():
 
     rng = random.Random(42)
     seeds = _directory_seeds()
-    parsed = 0
-    for _ in range(ITERATIONS):
+    parsed = attempts = 0
+    while parsed < ITERATIONS and attempts < 4 * ITERATIONS:  # every parser gets ITERATIONS inputs
+        attempts += 1
         image = mutate(rng, rng.choice(seeds), hot=0x5000, rounds=8)
         header = _expect_ok_or_ours(parse_pe_header, image)
         if header is None:
@@ -312,31 +341,63 @@ def test_fuzz_in_memory_directories_never_raise():
         parsed += 1
         assert all(entry.module and entry.name for entry in found.entries)
         assert all(len(descriptor.names) == len(descriptor.hints) for descriptor in descriptors)
-    assert parsed > 1000
+    assert parsed == ITERATIONS
+
+
+def _relocation_blocks(rng: random.Random, header: PEHeader, size: int) -> bytes:
+    """Relocation blocks that mostly hold pointer entries, so the relocated
+    pointers and the load base inference get work, not only rejections."""
+    kind = 10 if header.is_pe32_plus else 3
+    blocks = b""
+    for _ in range(rng.randrange(1, 4)):
+        page = rng.choice((0x1000, 0x2000, rng.randrange(0, size + 0x1000) & ~0xFFF))
+        entries = [(rng.choice((kind, kind, kind, 0, rng.randrange(16))) << 12) | rng.randrange(0x1000)
+                   for _ in range(rng.randrange(0, 24))]
+        body = b"".join(struct.pack("<H", entry) for entry in entries)
+        blocks += struct.pack("<II", page, rng.choice((8 + len(body), 8 + len(body), rng.randrange(0, 0x40)))) + body
+    return blocks
 
 
 def test_fuzz_fixups_never_raise():
-    from pe_rebuilder.core.fixups import analyze_relocations, read_load_config, read_tls
+    from pe_rebuilder.core.fixups import (
+        analyze_relocations,
+        infer_load_base,
+        read_load_config,
+        read_tls,
+        relocated_pointers,
+    )
 
     rng = random.Random(42)
     seeds = [make_process().image, make_process(pe32_plus=False).image]
-    checked = 0
-    for _ in range(ITERATIONS):
+    checked = attempts = 0
+    while checked < ITERATIONS and attempts < 4 * ITERATIONS:  # every parser gets ITERATIONS inputs
+        attempts += 1
         image = bytearray(mutate(rng, rng.choice(seeds), hot=0x6000, rounds=8))
         header = _expect_ok_or_ours(parse_pe_header, bytes(image))
         if header is None:
             continue
+        if rng.random() < 0.5 and len(header.data_directories) > 5:  # a relocation directory with pointers
+            blocks = _relocation_blocks(rng, header, len(image))
+            at = rng.choice((0x200, len(image) // 2, max(0, len(image) - len(blocks))))
+            image[at : at + len(blocks)] = blocks
+            offset = header.optional_header_offset + (112 if header.is_pe32_plus else 96) + 8 * 5
+            struct.pack_into("<II", image, offset, at, rng.choice((len(blocks), len(blocks) + 2, 0x40)))
         for index in (5, 9, 10):  # point the relocation, TLS or load config directory somewhere random
-            if rng.random() < 0.5 and len(header.data_directories) > index:
+            if rng.random() < 0.3 and len(header.data_directories) > index:
                 offset = header.optional_header_offset + (112 if header.is_pe32_plus else 96) + 8 * index
                 struct.pack_into("<II", image, offset, rng.randrange(0, len(image) + 0x100), rng.choice((0, 8, 0x40, 0x200)))
         header = parse_pe_header(bytes(image))
         report = analyze_relocations(bytes(image), header, header.image_base)
         assert len(report.problems) <= 8
+        values = relocated_pointers(bytes(image), header)
+        assert all(0 <= value < 1 << (8 * header.pointer_size) for value in values)
+        preferred = rng.choice((None, header.image_base, rng.getrandbits(8 * header.pointer_size)))
+        base = infer_load_base(bytes(image), header, preferred=preferred)
+        assert base is None or base == preferred or len(values) >= 8
         read_tls(bytes(image), header, header.image_base)
         read_load_config(bytes(image), header, header.image_base)
         checked += 1
-    assert checked > 1000
+    assert checked == ITERATIONS
 
 
 def test_fuzz_api_set_schema():

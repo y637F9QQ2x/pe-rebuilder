@@ -12,6 +12,9 @@ from _pe_factory import SectionSpec, build_pe
 from pe_rebuilder.core.apiset import api_set_key, is_api_set_name, parse_api_set_schema, parse_api_set_section
 from pe_rebuilder.core.errors import ParseError
 
+SYSTEM_ROOT = os.environ.get("SystemRoot", r"C:\Windows")
+"""Read when the module is imported: during the tests SystemRoot points at an empty directory (conftest)."""
+
 
 def schema(contracts, *, version=6, size=None, count=None, value_count=None, odd=False):
     """A version 6 schema: ``contracts`` are (name, [(importer, host), ...])."""
@@ -108,6 +111,39 @@ def test_malformed_schemas(data, message):
         parse_api_set_schema(data)
 
 
+def _shared_schema(count: int, values: int) -> bytes:
+    """``count`` contracts that all share one name and one table of ``values``
+    hosts (overlapping offsets are legal): a schema that is small but costs a
+    lot to parse."""
+    name = "api-ms-win-core-x-l1-1-0".encode("utf-16-le")
+    host = "kernelbase.dll".encode("utf-16-le")
+    entry_offset = 28
+    values_offset = entry_offset + 24 * count
+    name_offset = values_offset + 20 * values
+    host_offset = name_offset + len(name)
+    size = host_offset + len(host)
+    data = bytearray(size)
+    struct.pack_into("<7I", data, 0, 6, size, 0, count, entry_offset, 0, 0)
+    data[entry_offset:values_offset] = struct.pack("<6I", 0, name_offset, len(name), len(name) - 4, values_offset, values) * count
+    data[values_offset:name_offset] = struct.pack("<5I", 0, 0, 0, host_offset, len(host)) * values
+    data[name_offset:] = name + host
+    return bytes(data)
+
+
+def test_the_total_number_of_hosts_is_bounded():
+    import time
+
+    from pe_rebuilder.core.apiset import MAX_API_SET_VALUES
+
+    started = time.monotonic()
+    with pytest.raises(ParseError, match=f"more than {MAX_API_SET_VALUES} hosts"):
+        parse_api_set_schema(_shared_schema(0x10000, 64))  # 4M hosts through overlapping offsets
+    assert time.monotonic() - started < 30
+    assert MAX_API_SET_VALUES == 4 * 0x10000
+    # A schema of a realistic size still parses.
+    assert parse_api_set_schema(_shared_schema(2000, 2)) == {"api-ms-win-core-x-l1-1": "kernelbase.dll"}
+
+
 def test_parse_from_a_pe_section():
     built = build_pe(dll=True, sections=[SectionSpec(".apiset", schema(CONTRACTS), 0, 0x40000040)], with_reloc=False)
     assert parse_api_set_section(built.data)["api-ms-win-crt-runtime-l1-1"] == "ucrtbase.dll"
@@ -119,7 +155,7 @@ def test_parse_from_a_pe_section():
 @pytest.mark.skipif(not os.environ.get("PE_REBUILDER_REAL_BINARIES"), reason="opt-in: parses uncontrolled system binaries")
 @pytest.mark.skipif(sys.platform != "win32", reason="needs Windows")
 def test_the_schema_of_this_computer():
-    path = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "apisetschema.dll")
+    path = os.path.join(SYSTEM_ROOT, "System32", "apisetschema.dll")
     if not os.path.isfile(path):
         pytest.skip("apisetschema.dll is missing")
     with open(path, "rb") as handle:

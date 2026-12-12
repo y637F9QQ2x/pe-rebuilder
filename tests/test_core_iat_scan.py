@@ -381,3 +381,121 @@ def test_too_many_traced_hits(monkeypatch):
     image = _image({0x1000: K32 + 0x1000, 0x1008: 0x5000, 0x1010: 0x5000}, noise=False)
     with pytest.raises(ScanError, match="restrict"):
         find_iat_runs(image, EXPORTS, BASE, pointer_size=8, tracer=lambda value: K32 + 0x1010)
+
+
+def _distinct_slots(start: int, count: int, first_value: int) -> dict[int, int]:
+    return {start + 8 * index: first_value + 0x10 * index for index in range(count)}
+
+
+def test_seed_tracing_is_budgeted(monkeypatch):
+    """An IAT directory that spans the whole image, full of distinct values,
+    is traced for a bounded number of slots, not for every one."""
+    monkeypatch.setattr(iat_scan, "MAX_IMPORT_ENTRIES", 64)
+    size = 4 * 1024 * 1024
+    image = bytearray(size)
+    image[0:2] = b"XX"
+    struct.pack_into("<Q", image, 0x1000, K32 + 0x1000)
+    for index in range(0x2000 // 8, size // 8):
+        struct.pack_into("<Q", image, 8 * index, 0x10000000 + 0x10 * index)
+    calls = []
+
+    def tracer(value):
+        calls.append(value)
+        return None
+
+    result = find_iat_runs(bytes(image), EXPORTS, BASE, pointer_size=8, tracer=tracer, seed_ranges=[(0x2000, size)])
+    assert [entry.rva for entry in result.entries] == [0x1000]
+    assert len(calls) == 2 * 64  # the seed budget; without it, all 523,264 values would be traced
+    # Within the budget the seed slots are still traced.
+    stubs = {0x5000: K32 + 0x1010}
+    small = _image({0x1000: 0x5000}, noise=False)
+    seeded_hit = find_iat_runs(small, EXPORTS, BASE, pointer_size=8, tracer=stubs.get, seed_ranges=[(0x1000, 0x1008)])
+    assert [entry.rva for entry in seeded_hit.entries] == [0x1000]
+
+
+def test_seed_tracing_can_be_cancelled():
+    image = _image(_distinct_slots(0x100, 0x800, 0x10000000), size=0x5000, noise=False)
+    calls = []
+
+    def tracer(value):
+        calls.append(value)
+        return None
+
+    def cancel_after_tracing():
+        return len(calls) >= 1500
+
+    with pytest.raises(Cancelled):
+        find_iat_runs(image, EXPORTS, BASE, pointer_size=8, tracer=tracer, seed_ranges=[(0, 0x5000)],
+                      is_cancelled=cancel_after_tracing)
+    assert 1500 <= len(calls) < 1 + 0x800  # stopped at a poll in the seed phase, before every value was traced
+
+
+def test_traced_hits_stop_at_the_match_limit(monkeypatch):
+    """One exact hit next to slots that all trace to an export (through one
+    cached stub) must not grow the hits without bound."""
+    monkeypatch.setattr(iat_scan, "MAX_SCAN_MATCHES", 1000)
+    slots = {0x100: K32 + 0x1000}
+    slots.update({0x108 + 8 * index: 0x5000 for index in range(10000)})
+    image = _image(slots, size=0x100 + 8 * 10002, noise=False)
+    calls = []
+
+    def tracer(value):
+        calls.append(value)
+        return K32 + 0x1010
+
+    resolved = []
+    original = iat_scan._Tracing.resolve
+
+    def resolve(self, value, *, bounded=False):
+        result = original(self, value, bounded=bounded)
+        if result is not None:
+            resolved.append(value)  # every resolved value becomes a hit
+        return result
+
+    monkeypatch.setattr(iat_scan._Tracing, "resolve", resolve)
+    with pytest.raises(ScanError, match="restrict"):
+        find_iat_runs(image, EXPORTS, BASE, pointer_size=8, tracer=tracer)
+    assert len(calls) == 1  # one value, traced once
+    assert len(resolved) == 1000  # 1 exact + 1000 traced hits exceed the limit: the walk stops there
+
+
+def test_slots_in_trace_ranges_are_capped(monkeypatch):
+    """Slots whose values lie in private memory are traced from at most
+    MAX_SCAN_MATCHES slots; the scan completes and says it was limited."""
+    monkeypatch.setattr(iat_scan, "MAX_SCAN_MATCHES", 1000)
+    image = _image(_distinct_slots(0x100, 10000, 0x7FF700000000), size=0x100 + 8 * 10001, noise=False)
+    calls = []
+
+    def tracer(value):
+        calls.append(value)
+        return None
+
+    result = find_iat_runs(
+        image, EXPORTS, BASE, pointer_size=8, tracer=tracer, trace_ranges=[(0x7FF700000000, 0x7FF800000000)]
+    )
+    assert result.entries == [] and result.trace_limited
+    assert len(calls) <= 1000
+    unlimited = find_iat_runs(
+        _image(_distinct_slots(0x100, 10, 0x7FF700000000), size=0x200, noise=False), EXPORTS, BASE, pointer_size=8,
+        tracer=tracer, trace_ranges=[(0x7FF700000000, 0x7FF800000000)],
+    )
+    assert not unlimited.trace_limited
+
+
+def test_analysis_notes_a_truncated_private_memory_trace(monkeypatch):
+    from pe_rebuilder.core.iat_analysis import analyze_iat
+    from pe_rebuilder.core.pe_parser import parse_pe_header
+
+    monkeypatch.setattr(iat_scan, "MAX_SCAN_MATCHES", 8)
+    process = make_process()
+    image = bytearray(process.image)
+    data = parse_pe_header(process.image).sections[1]
+    assert data.name == ".data"
+    for index in range(32):  # slots that point into memory of no module
+        struct.pack_into("<Q", image, data.vaddr + 0x100 + 8 * index, 0x7FF700000000 + 0x10 * index)
+    analysis = analyze_iat(
+        bytes(image), parse_pe_header(bytes(image)), process.module_exports(), process.main_base,
+        memory_reader=lambda address, size: None, private_ranges=[(0x7FF700000000, 0x7FF800000000)],
+    )
+    assert analysis.scan.trace_limited
+    assert any(note.startswith("stub tracing stopped after a limited number") for note in analysis.notes)

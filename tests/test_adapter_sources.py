@@ -27,7 +27,7 @@ MAIN_PATH = "C:\\samples\\packed.exe"
 def _modules(process, *, main_name="packed.exe"):
     modules = [debugger.DebugModule(MAIN_PATH, main_name, process.main_base, process.main.size_of_image)]
     for dll, (built, base, _) in process.dlls.items():
-        modules.append(debugger.DebugModule(f"C:\\Windows\\System32\\{dll}", dll, base, built.size_of_image))
+        modules.append(debugger.DebugModule(f"Z:\\nonexistent\\System32\\{dll}", dll, base, built.size_of_image))
     return modules
 
 
@@ -457,7 +457,7 @@ def test_module_map_from_debugger_embeds_exports():
     specs = {spec.name: spec for spec in parse_module_map(text)}
     assert json.loads(text)["version"] == 3  # hints and aliases
     kernel = specs["KERNEL32.dll"]
-    assert kernel.exports and kernel.path == "C:\\Windows\\System32\\KERNEL32.dll" and kernel.size
+    assert kernel.exports and kernel.path == "Z:\\nonexistent\\System32\\KERNEL32.dll" and kernel.size
     heap = process.addresses[("KERNEL32.dll", "HeapAlloc")]
     assert kernel.forwarded == {heap: "HeapAlloc"} and heap not in kernel.exports
     # The real hints of the exporting DLL and every name of an address (its ordinal too) are kept.
@@ -585,3 +585,166 @@ def test_a_memory_dump_opened_as_a_pe_file_is_reported():
     assert adapter.image_source(right).notes == ()
     alone = bn.FakeBinaryView([(0x140000000, process.main.data)])
     assert adapter.image_source(alone).notes == ()
+
+
+# ------------------------------------------------------- damaged and old state
+
+DEEP = "[" * 100000 + "]" * 100000
+"""Nesting that exhausts the JSON decoder's recursion limit (RecursionError)."""
+
+
+def test_deeply_nested_metadata_is_damaged_data_that_can_be_replaced():
+    from pe_rebuilder import plugin
+
+    process = make_process()
+    raw = bn.FakeBinaryView([(0, process.image)], view_type="Raw")
+    raw.store_metadata(adapter.STATE_KEY, DEEP)
+    raw.store_metadata(adapter.MODULE_OVERRIDES_KEY, DEEP)
+    assert adapter.load_state(raw) == {}
+    assert adapter._module_overrides(raw) == {} and adapter.overridden_modules(raw) == []
+    assert adapter.image_source(raw).load_base == process.main_base
+    assert adapter.save_state(raw, base=0x150000000) == {"base": 0x150000000}  # the damaged state is replaced
+    assert json.loads(raw.metadata_store[adapter.STATE_KEY])["base"] == "0x150000000"
+    assert adapter.image_source(raw).load_base == 0x150000000
+    assert adapter.has_overrides(raw) and plugin._has_overrides(raw) is True  # so it can be cleared
+    assert adapter.clear_overrides(raw) == 0
+    assert adapter.MODULE_OVERRIDES_KEY not in raw.metadata_store and not adapter.has_overrides(raw)
+    raw.store_metadata(adapter.MODULE_OVERRIDES_KEY, DEEP)
+    raw.store_metadata(adapter.STATE_KEY, DEEP)
+    plugin.clear_overrides_command(raw)
+    assert not bn.log.find("error") and "removed" in bn.message_boxes[-1]["text"]
+    assert adapter.MODULE_OVERRIDES_KEY not in raw.metadata_store
+    plugin.clear_base_command(raw)  # Set/Clear Module Base and Clear Remembered Entry Point work again
+    plugin.clear_oep_command(raw)
+    assert not bn.log.find("error")
+
+
+def test_per_view_metadata_is_versioned():
+    from pe_rebuilder.core.overrides import parse_import_overrides
+
+    view = bn.FakeBinaryView([(0x10000, b"MZ")])
+    adapter.save_state(view, base=0x1000, oep_rva=0x20)
+    assert json.loads(view.metadata_store[adapter.STATE_KEY]) == {
+        "format": adapter.STATE_FORMAT, "version": adapter.METADATA_VERSION, "base": "0x1000", "oep_rva": "0x20",
+    }
+    assert adapter.METADATA_VERSION == 1 and adapter.STATE_FORMAT == "pe-rebuilder-state"
+    view.metadata_store[adapter.STATE_KEY] = json.dumps({"base": "0x2000", "oep_rva": "0x10"})  # unversioned (older)
+    assert adapter.load_state(view) == {"base": 0x2000, "oep_rva": 0x10}
+    view.metadata_store[adapter.STATE_KEY] = json.dumps(
+        {"format": adapter.STATE_FORMAT, "version": 2, "base": "0x3000", "later": [1, 2]}  # a newer version
+    )
+    assert adapter.load_state(view) == {"base": 0x3000}
+    text = json.dumps({"format": "pe-rebuilder-import-overrides", "version": 2, "module": "other.dll",
+                       "slots": {"0x1000": "drop"}})
+    assert adapter.store_overrides(view, text, parse_import_overrides(text), "C:\\o\\other.json") == "other.dll"
+    stored = json.loads(view.metadata_store[adapter.MODULE_OVERRIDES_KEY])
+    assert stored["format"] == "pe-rebuilder-module-overrides" and stored["version"] == 1
+    assert stored["modules"] == {"other": {"name": "other.dll", "path": "C:\\o\\other.json", "text": text}}
+    for document in ({"modules": {"x": {"text": "{}"}}}, {"format": "pe-rebuilder-module-overrides", "version": 2,
+                                                         "modules": {"x": {"text": "{}"}}}):
+        adapter.store_text(view, adapter.MODULE_OVERRIDES_KEY, json.dumps(document))
+        assert adapter._module_overrides(view) == {"x": {"name": "x", "path": "", "text": "{}"}}
+
+
+def test_override_presence_is_checked_without_parsing(monkeypatch):
+    from pe_rebuilder import plugin
+
+    view = bn.FakeBinaryView([(0x10000, b"MZ")])
+    assert plugin._has_overrides(view) is False
+    view.store_metadata(adapter.MODULE_OVERRIDES_KEY, json.dumps({"modules": {}}))
+    calls = []
+    original = json.loads
+
+    def spy(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(adapter.json, "loads", spy)
+    assert plugin._has_overrides(view) is True and calls == []  # a menu predicate parses nothing
+
+
+# ----------------------------------------------------------- module map files
+
+
+def test_module_map_dlls_must_be_regular_files(tmp_path, monkeypatch):
+    (tmp_path / "folder.dll").mkdir()
+    text = dump_module_map([ModuleSpec("folder.dll", 0x10000, path="folder.dll")])
+    modules, notes = adapter.exports_from_module_map_text(text, str(tmp_path))
+    assert modules == [] and "folder.dll" in notes[0] and "it is not a regular file" in notes[0]
+    process = make_process()
+    built = process.dlls["USER32.dll"][0]
+    (tmp_path / "user32.dll").write_bytes(built.data)
+    text = dump_module_map([ModuleSpec("USER32.dll", 0x10000000, path="user32.dll")])
+    monkeypatch.setattr(adapter, "MAX_DLL_FILE_SIZE", 0x100)
+    modules, notes = adapter.exports_from_module_map_text(text, str(tmp_path))
+    assert modules == [] and "is larger than 256 bytes" in notes[0]
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are POSIX")
+def test_a_fifo_in_a_module_map_does_not_block(tmp_path):
+    fifo = tmp_path / "pipe.dll"
+    os.mkfifo(fifo)
+    text = dump_module_map([ModuleSpec("pipe.dll", 0x10000, path=str(fifo))])
+    modules, notes = adapter.exports_from_module_map_text(text, str(tmp_path))  # open() would block forever
+    assert modules == [] and "not a regular file" in notes[0]
+
+
+def test_reading_module_map_dlls_can_be_cancelled(tmp_path, monkeypatch):
+    from pe_rebuilder.core.errors import Cancelled
+
+    process = make_process()
+    (tmp_path / "user32.dll").write_bytes(process.dlls["USER32.dll"][0].data)
+    text = dump_module_map([ModuleSpec("USER32.dll", 0x10000000, path="user32.dll")])
+    path = tmp_path / "map.json"
+    path.write_text(text, encoding="utf-8")
+    opened = []
+    original = adapter._read_file
+
+    def spy(file_path, limit):
+        opened.append(file_path)
+        return original(file_path, limit)
+
+    monkeypatch.setattr(adapter, "_read_file", spy)
+    with pytest.raises(Cancelled):
+        adapter.exports_from_module_map_text(text, str(tmp_path), is_cancelled=lambda: True)
+    assert opened == []
+    with pytest.raises(Cancelled):
+        adapter.exports_from_module_map(str(path), is_cancelled=lambda: True)
+    assert opened == [str(path)]  # the map itself, but none of the DLLs it names
+    modules, _ = adapter.exports_from_module_map_text(text, str(tmp_path), is_cancelled=lambda: False)
+    assert [module.name for module in modules] == ["USER32.dll"]
+
+
+def test_windows_paths_in_module_maps_are_absolute_on_every_host():
+    for path in ("C:\\Windows\\System32\\kernel32.dll", "D:/dlls/k.dll", "\\\\server\\share\\k.dll", "//server/k.dll"):
+        assert adapter._spec_path(ModuleSpec("k.dll", 0x1000, path=path), "/maps") == path
+    relative = ModuleSpec("k.dll", 0x1000, path="dlls/k.dll")
+    assert adapter._spec_path(relative, "/maps") == os.path.join("/maps", "dlls/k.dll")
+    text = dump_module_map([ModuleSpec("k.dll", 0x1000, path="C:\\Windows\\System32\\no-such-file.dll")])
+    _, missing, _ = adapter.module_map_report(text, os.path.join(os.sep, "maps", "m.json"))
+    assert missing == ["C:\\Windows\\System32\\no-such-file.dll"]  # not joined to the map's directory
+
+
+# ------------------------------------------------------------ API set search
+
+
+def test_the_api_set_search_in_the_memory_map_is_bounded(monkeypatch):
+    """A process can map many regions that start like a schema; at most
+    MAX_SCHEMA_CANDIDATES of them are read and parsed."""
+    starts = [0x7FF7_0000_0000 + 0x10000 * index for index in range(100)]
+    header = struct.pack("<II", 6, 0x100) + bytes(0xF8)  # a version 6 header that lists no contract
+    process, view = _live(
+        extra_regions=[(start, header) for start in starts],
+        memory_map=[debugger.DebugMemoryRegion(start, 0x100, execute=False) for start in starts],
+    )
+    calls = []
+    original = adapter.parse_api_set_schema
+
+    def spy(data):
+        calls.append(len(data))
+        return original(data)
+
+    monkeypatch.setattr(adapter, "parse_api_set_schema", spy)
+    controller = debugger.DebuggerController(view)
+    assert adapter._schema_from_memory_map(controller, view, adapter.debugger_modules(controller)) is None
+    assert len(calls) == adapter.MAX_SCHEMA_CANDIDATES == 8

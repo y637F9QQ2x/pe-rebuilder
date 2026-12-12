@@ -3,8 +3,11 @@
 Packers often fill IAT slots with the address of a small stub instead of the
 export itself.  :func:`follow_stub` decodes one stub and :func:`trace_stub`
 follows a chain of them (up to a few hops) until it reaches an address the
-caller recognises, like ImpREC's or Scylla's "level 1" tracer.  Recognised
-stubs (``disp`` are signed 32-bit displacements):
+caller recognises.  The idea is the one long familiar from the tracers of
+import reconstructors such as ImpREC; this module only decodes the fixed stub
+forms listed here, from the instruction encodings in the Intel and AMD
+architecture manuals.  Recognised stubs (``disp`` are signed 32-bit
+displacements):
 
 * ``E9 rel32`` / ``EB rel8`` - ``jmp`` to a relative target;
 * ``FF 25 disp32`` - ``jmp [mem]``: absolute on x86, RIP-relative on x64

@@ -20,6 +20,8 @@ What is rewritten in the headers:
 * IAT slots outside the section that holds most of them make their section
   writable (the loader only unprotects the IAT directory while binding); a code
   section is never made writable - such input raises :class:`BuildError`.
+* A section whose IAT slots lie in the alignment padding after its VirtualSize
+  gets its VirtualSize extended to cover them (its aligned extent is unchanged).
 * Debug directory entries get their PointerToRawData recomputed for the new
   layout (0 when the debug data is not mapped).
 
@@ -34,7 +36,7 @@ from __future__ import annotations
 
 import struct
 from dataclasses import replace
-from typing import Optional, Sequence, Union
+from typing import Callable, Optional, Sequence, Union
 
 from .byte_reader import Buffer
 from .checksum import pe_checksum
@@ -82,7 +84,14 @@ from .constants import (
     SECTION_HEADER_SIZE,
 )
 from .errors import BuildError, LayoutError, ParseError
-from .geometry import check_alignments, check_section_order, is_low_alignment, next_section_rva, virtual_end
+from .geometry import (
+    check_alignments,
+    check_section_order,
+    is_low_alignment,
+    next_section_rva,
+    slot_section_finder,
+    virtual_end,
+)
 from .import_builder import ImportTable, describe_import_section
 from .pe_parser import DataDirectory, PEHeader, Section, parse_pe_header, standard_optional_header_size
 from .util import align_up, is_uint
@@ -309,20 +318,17 @@ def _iat_layout(
     import_index: int,
     pointer_size: int,
     section_alignment: int,
+    section_of: Optional[Callable[[int], int]] = None,
 ) -> tuple[DataDirectory, set[int]]:
     """IAT directory covering the slots of the section holding most of them, and
-    the indexes of the other sections that hold slots."""
+    the indexes of the other sections that hold slots.  ``section_of`` is a
+    :func:`.geometry.slot_section_finder` for ``sections`` (built when absent)."""
+    if section_of is None:
+        section_of = slot_section_finder(sections, section_alignment, pointer_size)
     by_section: dict[int, list[int]] = {}
     for rva, _ in thunks:
-        index = next(
-            (
-                position
-                for position, section in enumerate(sections)
-                if section.vaddr <= rva and rva + pointer_size <= virtual_end(section, section_alignment)
-            ),
-            None,
-        )
-        if index is None:
+        index = section_of(rva)
+        if index < 0:
             raise BuildError(f"IAT slot {rva:#x} does not lie inside a section")
         if index == import_index:
             raise BuildError(f"IAT slot {rva:#x} lies inside the import section")
@@ -456,21 +462,30 @@ def write_pe(
         directories[DIR_IAT] = DataDirectory()
         thunks = table.thunks
         if thunks:
+            section_of = slot_section_finder(out_sections, section_alignment, pointer_size)
             directories[DIR_IAT], writable = _iat_layout(
-                thunks, out_sections, import_index, pointer_size, section_alignment
+                thunks, out_sections, import_index, pointer_size, section_alignment, section_of
             )
             slot = struct.Struct("<Q" if pointer_size == 8 else "<I")
+            extended: set[str] = set()
             for rva, value in thunks:
-                index = next(
-                    position
-                    for position, section in enumerate(out_sections)
-                    if section.vaddr <= rva and rva + pointer_size <= virtual_end(section, section_alignment)
-                )
+                index = section_of(rva)  # found: _iat_layout checked every slot
                 buffer = buffers[index]
                 relative = rva - out_sections[index].vaddr
                 if relative + pointer_size > len(buffer):
                     buffer.extend(bytes(relative + pointer_size - len(buffer)))
                 slot.pack_into(buffer, relative, value)
+                if relative + pointer_size > out_sections[index].vsize:
+                    # A slot in the alignment padding after VirtualSize: the loader maps and
+                    # fills it, but the section must cover it.  The slot ends at or below the
+                    # aligned end, so the section's aligned extent does not change.
+                    out_sections[index] = replace(out_sections[index], vsize=relative + pointer_size)
+                    extended.add(out_sections[index].name)
+            if extended:
+                notes.append(
+                    f"the VirtualSize of section(s) {', '.join(sorted(extended))} was extended to cover IAT slots "
+                    "in their alignment padding"
+                )
             for index in sorted(writable):
                 section = out_sections[index]
                 if section.characteristics & SCN_MEM_EXECUTE and not section.characteristics & SCN_MEM_WRITE:

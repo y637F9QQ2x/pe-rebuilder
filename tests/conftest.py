@@ -31,6 +31,22 @@ def _fresh_fake_api():
     binaryninja.reset()
 
 
+@pytest.fixture(scope="session")
+def _empty_system_root(tmp_path_factory):
+    return str(tmp_path_factory.mktemp("sysroot"))
+
+
+@pytest.fixture(autouse=True)
+def _no_system_directory(_empty_system_root, monkeypatch):
+    """The plugin reads ``%SystemRoot%\\System32\\apisetschema.dll``; point
+    SystemRoot and windir at an empty directory so no test depends on the
+    files of the computer it runs on.  Tests that need a schema there make
+    one; the opt-in system binary tests read the real directory, captured
+    when their module was imported."""
+    monkeypatch.setenv("SystemRoot", _empty_system_root)
+    monkeypatch.setenv("windir", _empty_system_root)
+
+
 @pytest.fixture
 def bn():
     return binaryninja

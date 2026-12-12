@@ -33,7 +33,7 @@ from .constants import DIR_IAT, SCN_MEM_EXECUTE, SCN_MEM_WRITE
 from .directories import DelayDescriptor, DirectoryImports, read_delay_directory, read_import_directory, slot_value
 from .errors import BuildError, ScanError
 from .exports import ExportIndex
-from .geometry import virtual_end
+from .geometry import slot_section_finder
 from .iat_scan import IATScanResult, find_iat_runs
 from .models import SOURCE_OVERRIDE, SOURCE_TRACED, IATEntry, encode_dll_name, encode_function_name, parse_ordinal_name
 from .overrides import MODE_REPLACE, ImportOverrides
@@ -277,6 +277,7 @@ def _placement(
     alignment = header.section_alignment if is_power_of_two(header.section_alignment) else 0x1000
     rejected: list[RejectedSlot] = []
     placed: dict[int, tuple[IATEntry, int]] = {}
+    section_of = slot_section_finder(header.sections, alignment, pointer_size)
     for rva in sorted(accepted):
         entry = accepted[rva]
         reason = ""
@@ -286,14 +287,7 @@ def _placement(
         elif not _valid_names(entry):
             reason = "the module or function name cannot be written to an import directory"
         else:
-            index = next(
-                (
-                    position
-                    for position, section in enumerate(header.sections)
-                    if section.vaddr <= rva and rva + pointer_size <= virtual_end(section, alignment)
-                ),
-                -1,
-            )
+            index = section_of(rva)
             if index < 0:
                 reason = "the slot is not inside a section"
         if reason:
@@ -331,6 +325,7 @@ def _delay(
     descriptors: Sequence[DelayDescriptor],
     mode: str,
     notes: list[str],
+    is_cancelled: Optional[CancelCallback] = None,
 ) -> tuple[list[DelayOutcome], list[tuple[int, bytes]], list[IATEntry]]:
     size = header.pointer_size
     end = image_base + len(blob)
@@ -348,7 +343,11 @@ def _delay(
                     thunks[index] = original
         missing_slots += [descriptor.slots[index] for index in bound if index not in thunks]
         plans.append((descriptor, values, bound, thunks))
-    found = find_delay_thunks(blob, header, image_base, missing_slots) if mode == DELAY_KEEP and missing_slots else {}
+    found = (
+        find_delay_thunks(blob, header, image_base, missing_slots, is_cancelled=is_cancelled)
+        if mode == DELAY_KEEP and missing_slots
+        else {}
+    )
 
     outcomes: list[DelayOutcome] = []
     patches: list[tuple[int, bytes]] = []
@@ -503,7 +502,9 @@ def analyze_iat(
         else:
             isolated += run_entries
     if isolated:
-        references = find_slot_references(blob, header, image_base, [entry.rva for entry in isolated])
+        references = find_slot_references(
+            blob, header, image_base, [entry.rva for entry in isolated], is_cancelled=is_cancelled
+        )
         for entry in isolated:
             if references.get(entry.rva):
                 accepted[entry.rva] = entry
@@ -565,7 +566,9 @@ def analyze_iat(
     accepted_rvas = set(accepted)
     rejected = [slot for slot in rejected if slot.rva not in accepted_rvas]
 
-    delay_outcomes, patches, delay_entries = _delay(blob, header, image_base, delays, opts.delay_imports, notes)
+    delay_outcomes, patches, delay_entries = _delay(
+        blob, header, image_base, delays, opts.delay_imports, notes, is_cancelled
+    )
     for entry in delay_entries:
         accepted[entry.rva] = entry
 

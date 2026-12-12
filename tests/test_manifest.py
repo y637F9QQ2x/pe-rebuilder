@@ -31,6 +31,8 @@ VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)(\.(0|[1-9]\d*))?$")
 ALLOWED_TYPES = {"core", "ui", "architecture", "binaryview", "helper", "sync"}
 FORBIDDEN_NAME_WORDS = ("binary ninja", "binja", "plugin", "extension")
 PLATFORMS = ["Darwin", "Linux", "Windows"]
+SUPERIORITY_WORDS = ("first", "best", "better", "faster", "superior", "unlike")
+"""Credit is given without comparing this extension favourably with the tools it follows."""
 
 
 @pytest.fixture(scope="module")
@@ -59,7 +61,7 @@ def test_metadata_version(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.fullmatch(version)
-    assert version == "1.0.0" == __version__
+    assert version == "1.0.1" == __version__
 
 
 def test_types(manifest):
@@ -79,6 +81,8 @@ def test_platforms_and_install_instructions(manifest):
     instructions = manifest["installinstructions"]
     assert sorted(instructions) == PLATFORMS
     assert all(isinstance(text, str) and text.strip() for text in instructions.values())
+    for platform in PLATFORMS:
+        assert instructions[platform] == "Install via the Extension Manager (Plugins > Manage Extensions)."
 
 
 def test_name(manifest):
@@ -95,8 +99,18 @@ def test_descriptions(manifest):
     assert 0 < len(description) <= 50 and "\n" not in description
     assert description == "Rebuild a PE file from a memory dump using its IAT"
     long = manifest["longdescription"]
+    assert len(long) >= 100  # shown instead of the README, whose relative links would break there
     assert long.startswith("Rebuild a loadable PE file from the memory image of a module")
-    assert "## Quick start" in long and "Plugins > PE Rebuilder" in long and "\r" not in long
+    assert long.index("## Features") < long.index("## Usage") < long.index("## Prior art")
+    assert "Plugins > PE Rebuilder" in long and "\r" not in long
+    assert "](LICENSE)" not in long and "](README" not in long  # no relative links
+    prior = long[long.index("## Prior art") :]
+    for name in ("Scylla", "ImpREC", "pe-sieve", "GPL-3.0", "BSD-2-Clause"):
+        assert name in prior, name
+    assert "No code from these projects is used; this implementation follows the public" in prior
+    assert "not affiliated with or endorsed by" in prior
+    for word in SUPERIORITY_WORDS:
+        assert not re.search(rf"\b{word}\b", long, re.IGNORECASE), word
     # The commands the long description names exist under these names.
     from pe_rebuilder import plugin
 
@@ -165,3 +179,64 @@ def test_pytest_configuration():
     assert "[tool.pytest.ini_options]" in text
     assert 'testpaths = ["tests"]' in text
     assert 'addopts = "--import-mode=importlib -q"' in text
+
+
+def test_coverage_is_enforced():
+    text = _read("pyproject.toml")
+    assert text.startswith("# PE Rebuilder is a Binary Ninja plugin, not an installable Python distribution.")
+    assert 'include = ["pe_rebuilder/core/*"]' in text and "fail_under = 90" in text and "branch = true" in text
+
+
+def test_line_endings_are_normalized_by_git():
+    with open(os.path.join(ROOT, ".gitattributes"), "rb") as handle:
+        assert handle.read() == b"* text=auto eol=lf\n"
+
+
+def test_workflows():
+    ci = _read(".github/workflows/ci.yml")
+    assert "python -m coverage run -m pytest tests/" in ci and "python -m coverage report" in ci
+    assert "os: [ubuntu-latest, windows-latest, macos-latest]" in ci and "fail-fast: false" in ci
+    assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
+    release = _read(".github/workflows/release.yml")
+    assert "uses: Vector35/plugin_actions@v1" in release and "workflow_dispatch:" in release
+
+
+def _readme() -> str:
+    return _read("README.md")
+
+
+def test_readme_documents_commands_and_settings():
+    from pe_rebuilder import plugin
+
+    readme = _readme()
+    for _, name, _, _, _ in plugin.command_table():
+        assert name.split("\\", 1)[1] in readme, name
+    assert "Plugins > PE Rebuilder > Rebuild PE..." in readme
+    for key, properties in plugin.SETTINGS:
+        assert f"`{key}`" in readme and f"| {properties['title']} |" in readme, key
+    for section in ("## Installation", "## Commands", "## Settings", "## Limitations", "## Prior art", "## Development",
+                    "## License"):
+        assert section in readme, section
+    assert "PE_REBUILDER_REAL_BINARIES=1" in readme and "python -m coverage run -m pytest tests/ -v" in readme
+
+
+def test_readme_credits_prior_art():
+    readme = _readme()
+    prior = readme[readme.index("## Prior art") : readme.index("## Development")]
+    for name in ("Scylla", "ImpREC", "pe-sieve", "GPL-3.0", "BSD-2-Clause", "pefile", "Ero Carrera", "MIT"):
+        assert name in prior, name
+    assert "No code from these projects is used; this implementation follows the public" in prior
+    assert "not affiliated with or endorsed by" in prior
+    for word in SUPERIORITY_WORDS:
+        assert not re.search(rf"\b{word}\b", prior, re.IGNORECASE), word
+    license_section = readme[readme.index("## License") :]
+    assert "Vector35" in license_section and "sample_plugin" in license_section  # the copied release workflow
+
+
+def test_no_byline_or_ai_wording_in_the_readme():
+    readme = _readme()
+    assert "Kazuma " + "Matsumoto" not in readme  # the name belongs in LICENSE and plugin.json only
+    assert readme.rstrip().endswith("MIT, see [LICENSE](LICENSE).")
+    lowered = readme.lower()
+    for phrase in ("co-authored" + "-by", "generated " + "with", "anthro" + "pic", "clau" + "de"):
+        assert phrase not in lowered, phrase

@@ -636,20 +636,15 @@ def _start_rebuild(
             oep_source = _EP_REMEMBERED
         if note:
             problems.append(note)
-    if rebuild_imports and not adapter.export_source_available(bv, source):
-        if not adapter.import_directory_usable(bv, source, header):
-            raise adapter.AdapterError(adapter.NO_EXPORTS_MESSAGE)
-        problems.append(
-            "no export information is available (no debugger, no module map); only the import directory found "
-            "in memory is used"
-        )
+    # Without export information only the import directory in memory can name
+    # the imports; whether it can is checked in the background, on the image
+    # the rebuild reads anyway.
+    need_directory = rebuild_imports and not adapter.export_source_available(bv, source)
     path = _ask_save(
         "Save the rebuilt PE file as",
         "Executables (*.exe *.dll *.sys);;All Files (*)",
         adapter.default_output_name(bv, header, source),
     )
-    if remember is not None and source.kind == "view":
-        adapter.save_state(bv, oep_rva=remember, oep=None)
     forwarders = _setting("bool", SETTING_FORWARDERS, True)
     api_sets = _setting("bool", SETTING_API_SETS, True)
     overlay = _setting("bool", SETTING_OVERLAY, True)
@@ -669,6 +664,7 @@ def _start_rebuild(
             progress=task.step,
             is_cancelled=task.is_cancelled,
             inputs=inputs,
+            require_import_directory=need_directory,
         )
         if problems:
             result = replace(result, warnings=tuple(problems) + result.warnings)
@@ -684,7 +680,11 @@ def _start_rebuild(
                 _on_main_thread(lambda: _report(bv, f"{TITLE}: {title}", markdown, text))
                 return
         adapter.write_output(path, result.data)
-        _finish_rebuild(bv, title, result, path, source)
+        if remember is not None and source.kind == "view":
+            # Only now: a rebuild that failed, was cancelled or was not written remembers nothing.
+            adapter.save_state(bv, oep_rva=remember, oep=None)
+        # The load base the rebuild used (it is inferred in the background for a Raw dump).
+        _finish_rebuild(bv, title, result, path, replace(source, load_base=result.image_base))
 
     _start(bv, title, work)
 
@@ -714,7 +714,8 @@ def _finish_rebuild(bv: Any, title: str, result: RebuildResult, path: str, sourc
 
 @_command("Rebuild PE")
 def rebuild_command(bv: Any) -> None:
-    _start_rebuild(bv, "Rebuild PE", adapter.image_source(bv), oep=None, oep_source="", rebuild_imports=True)
+    source = adapter.image_source(bv, infer_base=False)  # a Raw dump's base is inferred in the background
+    _start_rebuild(bv, "Rebuild PE", source, oep=None, oep_source="", rebuild_imports=True)
 
 
 _EP_HEADER = "the header's AddressOfEntryPoint"
@@ -730,7 +731,7 @@ def rebuild_with_oep_here(bv: Any, address: int) -> None:
     """The selected address is the entry point of the image that contains it:
     the view's module, or (with the debugger) another module of the process or
     a PE image mapped by hand."""
-    source, rva = adapter.source_containing(bv, address)
+    source, rva = adapter.source_containing(bv, address, infer_base=False)
     _start_rebuild(bv, _title_for(source), source, oep=rva, oep_source=_EP_PICKED, rebuild_imports=True, remember=rva)
 
 
@@ -858,7 +859,8 @@ def rebuild_at_address_command(bv: Any) -> None:
 
 @_command("Dump Image")
 def dump_command(bv: Any) -> None:
-    _start_rebuild(bv, "Dump Image", adapter.image_source(bv), oep=None, oep_source="", rebuild_imports=False)
+    source = adapter.image_source(bv, infer_base=False)
+    _start_rebuild(bv, "Dump Image", source, oep=None, oep_source="", rebuild_imports=False)
 
 
 # --------------------------------------------------------------------- scans
@@ -868,7 +870,10 @@ def _start_scan(
     bv: Any, title: str, selection: Optional[tuple[int, int]], source: Optional[adapter.ImageSource] = None
 ) -> None:
     if source is None:
-        source = adapter.source_containing(bv, selection[0])[0] if selection is not None else adapter.image_source(bv)
+        if selection is not None:
+            source = adapter.source_containing(bv, selection[0], infer_base=False)[0]
+        else:
+            source = adapter.image_source(bv, infer_base=False)
     problems: list[str] = []
     options = options_from_settings(problems=problems)
     header_source = _header_source(problems)
@@ -900,9 +905,10 @@ def _start_scan(
         if problems:
             analysis = replace(analysis, notes=tuple(problems) + analysis.notes)
         adapter.remember_scan(bv, analysis, MODE_REPLACE if selection is not None else MODE_MERGE, scanned_module)
-        what = f"{source.name} " if source.kind != "view" and source.name else "the module "
-        report_title = f"{TITLE}: IAT of {what}at {source.load_base:#x}"
-        target, link, view_base = _report_target(bv, source)
+        scanned = replace(source, load_base=analysis.image_base)  # the load base the scan used
+        what = f"{scanned.name} " if scanned.kind != "view" and scanned.name else "the module "
+        report_title = f"{TITLE}: IAT of {what}at {scanned.load_base:#x}"
+        target, link, view_base = _report_target(bv, scanned)
         markdown = render_scan_markdown(analysis, title=report_title, link=link, view_base=view_base)
         text = render_scan_text(analysis, title=report_title, view_base=view_base)
         _on_main_thread(lambda: _report(target, report_title, markdown, text))
@@ -954,7 +960,7 @@ def scan_at_address_command(bv: Any) -> None:
 
 @_command("Annotate IAT Slots")
 def annotate_command(bv: Any) -> None:
-    source = adapter.image_source(bv)
+    source = adapter.image_source(bv, infer_base=False)
     problems: list[str] = []
     options = options_from_settings(problems=problems)
     header_source = _header_source(problems)
@@ -998,11 +1004,14 @@ def annotate_command(bv: Any) -> None:
 
 def _auto_base(bv: Any) -> str:
     try:
-        source = adapter.image_source(bv, base=None) if "base" not in adapter.load_state(bv) else None
+        # No inference here: it reads the whole image, too slow for a command callback.
+        source = adapter.image_source(bv, base=None, infer_base=False) if "base" not in adapter.load_state(bv) else None
     except PERebuilderError:
         return "none detected"
     if source is None:
         return "set by hand"
+    if source.base_origin == adapter.BASE_PENDING:
+        return f"{source.load_base:#x} from its headers, unless its relocated pointers show another"
     return f"{source.load_base:#x}"
 
 
@@ -1060,29 +1069,37 @@ def clear_oep_command(bv: Any) -> None:
 @_command("Load Module Map")
 def load_map_command(bv: Any) -> None:
     path = _ask_open("Open a PE Rebuilder module map", "Module maps (*.json);;All Files (*)")
-    data = _read_document(path, MAX_MODULE_MAP_SIZE)
-    if len(data) > MAX_MODULE_MAP_SIZE:
-        raise adapter.AdapterError(f"{path} is larger than {MAX_MODULE_MAP_SIZE} bytes")
-    try:
-        text = data.decode("utf-8-sig")
-    except UnicodeDecodeError as exc:
-        raise adapter.AdapterError(f"{path} is not UTF-8 text: {exc.reason}") from None
-    count, missing, overlaps = adapter.module_map_report(text, path)
-    absolute = os.path.abspath(path)
-    adapter.store_text(bv, adapter.MODULE_MAP_KEY, text)
-    adapter.save_state(bv, module_map=absolute)
-    message = (
-        f"Stored the module map {absolute} ({count} module(s)) in this database; later runs use the stored copy, "
-        "so moving or editing the file has no effect until it is loaded again."
-    )
-    if missing:
-        listed = ", ".join(missing[:5]) + (f" and {len(missing) - 5} more" if len(missing) > 5 else "")
-        message += f" DLL files it names are read on every run; {len(missing)} are missing now: {listed}."
-    if overlaps:
-        message += f" Modules overlap: {'; '.join(overlaps[:3])}."
-    if adapter.debugger_controller(bv) is not None:
-        message += " The debugger is connected: until it disconnects, exports are read from the process instead."
-    _message(bv, "Load Module Map", message, error=bool(missing))
+    live = adapter.debugger_controller(bv) is not None
+    limit = MAX_MODULE_MAP_SIZE
+
+    def work(task: _Task) -> None:
+        # Reading and checking a map of up to 16 MiB is too slow for the command callback.
+        task.step("reading the module map")
+        data = _read_document(path, limit)
+        if len(data) > limit:
+            raise adapter.AdapterError(f"{path} is larger than {limit} bytes")
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise adapter.AdapterError(f"{path} is not UTF-8 text: {exc.reason}") from None
+        count, missing, overlaps = adapter.module_map_report(text, path)
+        absolute = os.path.abspath(path)
+        adapter.store_text(bv, adapter.MODULE_MAP_KEY, text)
+        adapter.save_state(bv, module_map=absolute)
+        message = (
+            f"Stored the module map {absolute} ({count} module(s)) in this database; later runs use the stored "
+            "copy, so moving or editing the file has no effect until it is loaded again."
+        )
+        if missing:
+            listed = ", ".join(missing[:5]) + (f" and {len(missing) - 5} more" if len(missing) > 5 else "")
+            message += f" DLL files it names are read on every run; {len(missing)} are missing now: {listed}."
+        if overlaps:
+            message += f" Modules overlap: {'; '.join(overlaps[:3])}."
+        if live:
+            message += " The debugger is connected: until it disconnects, exports are read from the process instead."
+        task.notify(message, error=bool(missing))
+
+    _start(bv, "Load Module Map", work)
 
 
 @_command("Clear Module Map")
@@ -1121,21 +1138,26 @@ def save_map_command(bv: Any) -> None:
 @_command("Load Import Overrides")
 def load_overrides_command(bv: Any) -> None:
     path = _ask_open("Open a PE Rebuilder import override file", "Import overrides (*.json);;All Files (*)")
-    data = _read_document(path, MAX_OVERRIDES_SIZE)
-    overrides = parse_import_overrides(data)
-    target = adapter.store_overrides(bv, data.decode("utf-8-sig"), overrides, os.path.abspath(path))
-    if target == "this view's module":
-        applied = "Rebuild PE and Scan IAT apply them"
-    else:
-        applied = (
-            f"they are for {target}: Rebuild Module..., Rebuild PE at Address... and the scans of {target} apply them"
+
+    def work(task: _Task) -> None:
+        # Parsing an override file of several MiB is too slow for the command callback.
+        task.step("reading the import overrides")
+        data = _read_document(path, MAX_OVERRIDES_SIZE)
+        overrides = parse_import_overrides(data)
+        target = adapter.store_overrides(bv, data.decode("utf-8-sig"), overrides, os.path.abspath(path))
+        if target == "this view's module":
+            applied = "Rebuild PE and Scan IAT apply them"
+        else:
+            applied = (
+                f"they are for {target}: Rebuild Module..., Rebuild PE at Address... and the scans of {target} "
+                "apply them"
+            )
+        task.notify(
+            f"Stored {len(overrides.imports)} slot override(s) and {len(overrides.dropped)} drop(s) ({overrides.mode} "
+            f"mode) from {path}; {applied} until PE Rebuilder > Clear Import Overrides."
         )
-    _message(
-        bv,
-        "Load Import Overrides",
-        f"Stored {len(overrides.imports)} slot override(s) and {len(overrides.dropped)} drop(s) ({overrides.mode} "
-        f"mode) from {path}; {applied} until PE Rebuilder > Clear Import Overrides.",
-    )
+
+    _start(bv, "Load Import Overrides", work)
 
 
 @_command("Clear Import Overrides")
@@ -1268,7 +1290,9 @@ def _register_settings() -> None:
     settings = bn.Settings()
     settings.register_group(SETTINGS_GROUP, TITLE)
     for key, properties in SETTINGS:
-        if not settings.register_setting(key, json.dumps(properties)):
+        # register_setting returns False for a key another copy of the plugin (a second install,
+        # or a reload under another package name) already registered: that is not a failure.
+        if not settings.register_setting(key, json.dumps(properties)) and not settings.contains(key):
             adapter.get_logger().log_warn(f"could not register setting {key}")
 
 

@@ -37,6 +37,8 @@ pytestmark = [
 ]
 
 POINTER_SIZE = struct.calcsize("P")
+SYSTEM_ROOT = os.environ.get("SystemRoot", r"C:\Windows")
+"""Read when the module is imported: during the tests SystemRoot points at an empty directory (conftest)."""
 IMPORTS = {
     "KERNEL32.dll": ["GetCurrentProcessId", "GetTickCount", "HeapAlloc", "GetProcAddress", "Sleep"],
     "ntdll.dll": ["RtlGetVersion", "NtClose"],
@@ -174,7 +176,7 @@ def test_in_memory_exports_match_getprocaddress(win):
 
 @pytest.mark.parametrize("name", ["kernel32.dll", "user32.dll"])
 def test_system_dll_from_disk_rebuilds(name, tmp_path):
-    path = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", name)
+    path = os.path.join(SYSTEM_ROOT, "System32", name)
     if not os.path.isfile(path):
         pytest.skip(f"{path} is missing")
     from pe_rebuilder.core.layout import map_pe, unmap_pe

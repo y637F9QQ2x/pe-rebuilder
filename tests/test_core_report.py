@@ -276,6 +276,54 @@ def test_long_problem_tables_are_cut(monkeypatch):
     assert "1 more slots are not shown." in render_rebuild_markdown(result)
 
 
+def test_reports_of_many_runs_are_bounded():
+    """20,000 two-slot runs (pairs of real export addresses in a data section):
+    each run's slots are found by binary search, not by a walk over every
+    entry, and the runs table and every plain-text section are cut."""
+    import time
+
+    from pe_rebuilder.core.iat_analysis import IATAnalysis, RejectedSlot
+
+    runs = []
+    for index in range(20000):
+        start = 0x10000 + 0x20 * index
+        entries = (IATEntry(start, "k.dll", f"A{index}"), IATEntry(start + 8, "u.dll", f"B{index}"))
+        runs.append(IATRun(start, start + 0x10, entries, ((start + 0x18, 0xBAD),), ((start + 8, 0x5000, 0x7000),)))
+    scan = IATScanResult(8, 0x140000000, tuple(runs))
+    analysis = IATAnalysis(
+        image_base=0x140000000,
+        pointer_size=8,
+        scan=scan,
+        entries=tuple(scan.entries),
+        unresolved=tuple(scan.unresolved),
+        rejected=tuple(RejectedSlot(0x900000 + 8 * index, 1, "k.dll", "X", "isolated") for index in range(20000)),
+    )
+    started = time.monotonic()
+    markdown = render_scan_markdown(analysis)
+    text = render_scan_text(analysis)
+    assert time.monotonic() - started < 30
+    limit = report.MAX_REPORT_ROWS
+    assert f"{20000 - limit} more runs are not shown." in markdown and f"{20000 - limit} more runs are not shown." in text
+    assert f"| {limit} | " in markdown and f"| {limit + 1} | " not in markdown
+    assert "| 1 | 0x140010000 | 0x140010010 | 2 | k.dll, u.dll |" in markdown  # each run still shows its slots
+    assert "run 1: 0x140010000-0x140010010, 2 slots" in text and f"run {limit + 1}:" not in text
+    sections = 5  # runs, slots, traced, unresolved, rejected
+    assert len(text.splitlines()) <= sections * (limit + 1) + 3
+    assert text.count("... ") == 4 and f"... {40000 - limit} more" in text and f"... {20000 - limit} more" in text
+
+
+def test_plain_text_rebuild_report_is_cut(monkeypatch):
+    process = make_process()
+    image = bytearray(process.image)
+    heap = next(rva for rva, key in process.expected.items() if key[1] == "HeapAlloc")
+    struct.pack_into("<Q", image, heap, 0x7FFA0000BEEF)
+    result = rebuild_pe(bytes(image), process.module_exports(), process.main_base, options=RebuildOptions(trace_stubs=False))
+    assert "not imported " in render_rebuild_text(result)
+    monkeypatch.setattr(report, "MAX_REPORT_ROWS", 0)
+    text = render_rebuild_text(result)
+    assert "not imported " not in text and "... 1 more" in text
+
+
 def test_every_scan_table_shows_both_addresses_in_a_raw_view():
     from pe_rebuilder.core.iat_analysis import DelayOutcome, Disagreement, IATAnalysis, RejectedSlot
 

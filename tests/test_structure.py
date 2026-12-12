@@ -17,11 +17,18 @@ PACKAGE = os.path.join(ROOT, "pe_rebuilder")
 CORE = os.path.join(PACKAGE, "core")
 
 STDLIB = set(getattr(sys, "stdlib_module_names", ())) or {
-    "__future__", "array", "bisect", "contextlib", "dataclasses", "json", "struct", "sys", "types", "typing",
+    "__future__", "array", "bisect", "contextlib", "dataclasses", "functools", "json", "re", "struct", "sys", "types",
+    "typing",
 }
-FORBIDDEN_CALLS = {"eval", "exec", "compile", "__import__"}
-FORBIDDEN_MODULES = {"subprocess", "socket", "urllib", "http", "ftplib", "pickle", "marshal", "shelve", "ctypes",
-                     "requests", "telnetlib", "smtplib", "multiprocessing"}
+FORBIDDEN_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
+FORBIDDEN_MODULES = {
+    "subprocess", "socket", "ssl", "urllib", "http", "ftplib", "smtplib", "telnetlib", "xmlrpc", "requests",
+    "pickle", "marshal", "shelve", "ctypes", "multiprocessing", "webbrowser", "asyncio",
+}
+FORBIDDEN_OS = {"system", "popen", "spawnl", "spawnv", "execv", "execve", "execl", "startfile", "fork", "remove",
+                "unlink", "rmdir", "removedirs"}
+DELETE_ALLOWED = {(os.path.join(PACKAGE, "bn_adapter.py"), "_discard_temporary")}
+"""The one place that deletes a file: the temporary file write_output itself created."""
 
 
 def _sources(directory: str) -> list[str]:
@@ -67,16 +74,82 @@ def test_imports_within_the_plugin_are_relative(path):
             assert name.split(".")[0] != "pe_rebuilder", f"{path} hardcodes the package name"
 
 
+def _os_attributes(tree: ast.AST) -> list[tuple[str, ast.Attribute]]:
+    """``(innermost enclosing function name or "", node)`` for every ``os.<name>``
+    attribute (a call or any other use) in ``tree``."""
+    found: list[tuple[str, ast.Attribute]] = []
+
+    def visit(node: ast.AST, function: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            inner = child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else function
+            if isinstance(child, ast.Attribute) and isinstance(child.value, ast.Name) and child.value.id == "os":
+                found.append((inner, child))
+            visit(child, inner)
+
+    visit(tree, "")
+    return found
+
+
+def _forbidden_os_uses(path: str, tree: ast.AST) -> list[tuple[str, str, str]]:
+    return [(path, function, node.attr) for function, node in _os_attributes(tree) if node.attr in FORBIDDEN_OS]
+
+
 @pytest.mark.parametrize("path", PACKAGE_SOURCES, ids=os.path.relpath)
 def test_no_dangerous_calls_or_modules(path):
     tree = _tree(path)
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             assert node.func.id not in FORBIDDEN_CALLS, f"{path} calls {node.func.id}"
-        if isinstance(node, ast.Attribute) and node.attr in ("system", "popen", "spawnl", "execv"):
-            assert not (isinstance(node.value, ast.Name) and node.value.id == "os"), f"{path} uses os.{node.attr}"
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            assert node.func.attr not in ("unlink", "rmtree"), f"{path}:{node.lineno} deletes files"
+        if isinstance(node, ast.ImportFrom) and node.module in ("os", "shutil"):
+            names = {alias.name for alias in node.names}
+            assert not names & (FORBIDDEN_OS | {"rmtree", "*"}), f"{path} imports {names} from {node.module}"
+    for _, function, attribute in _forbidden_os_uses(path, tree):
+        assert (path, function) in DELETE_ALLOWED, f"{path}: {function or 'module level'} uses os.{attribute}"
     for _, name in _imports(tree):
         assert name.split(".")[0] not in FORBIDDEN_MODULES, f"{path} imports {name}"
+
+
+def test_the_only_file_deletion_is_the_allowlisted_helper():
+    """The forbidden-call check really sees os.remove/os.unlink: the allowlisted
+    helper is the only use, and the same call anywhere else is rejected."""
+    uses = [use for path in PACKAGE_SOURCES for use in _forbidden_os_uses(path, _tree(path))]
+    assert uses == [(os.path.join(PACKAGE, "bn_adapter.py"), "_discard_temporary", "remove")]
+    rogue = ast.parse("def cleanup(path):\n    os.unlink(path)\n\n\ndrop = os.remove\n")
+    found = _forbidden_os_uses("rogue.py", rogue)
+    assert found == [("rogue.py", "cleanup", "unlink"), ("rogue.py", "", "remove")]
+    assert not any((path, function) in DELETE_ALLOWED for path, function, _ in found)
+
+
+def test_the_delete_helper_only_discards_write_outputs_own_temporary_file():
+    """The allowlisted helper is called only by write_output, with the path that
+    tempfile.mkstemp returned in that call."""
+    callers = []
+    for path in PACKAGE_SOURCES:
+        for function in ast.walk(_tree(path)):
+            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for node in ast.walk(function):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_discard_temporary":
+                    callers.append((os.path.basename(path), function.name, ast.unparse(node.args[0])))
+    assert callers == [("bn_adapter.py", "write_output", "temporary")]
+    write_output = next(
+        node for node in ast.walk(_tree(os.path.join(PACKAGE, "bn_adapter.py")))
+        if isinstance(node, ast.FunctionDef) and node.name == "write_output"
+    )
+    sources = [
+        ast.unparse(node.value)
+        for node in ast.walk(write_output)
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Tuple) and "temporary" in ast.unparse(target) for target in node.targets)
+    ]
+    assert len(sources) == 1 and sources[0].startswith("tempfile.mkstemp(")
+    stores = [
+        node for node in ast.walk(write_output)
+        if isinstance(node, ast.Name) and node.id == "temporary" and isinstance(node.ctx, ast.Store)
+    ]
+    assert len(stores) == 1  # bound once, by mkstemp
 
 
 NEWER_TYPING = {"Self", "override", "TypeAlias", "TypeAliasType", "Never", "LiteralString", "Unpack", "TypeVarTuple"}
@@ -134,19 +207,29 @@ def test_core_module_globals_are_immutable(path):
 
 
 def test_entry_point_matches_the_template():
+    """Only a missing ``binaryninja`` is tolerated (the folder imported outside
+    Binary Ninja); any other ImportError (a broken relative import, a stdlib
+    module missing from the embedded Python) is raised, not hidden."""
     with open(os.path.join(ROOT, "__init__.py"), encoding="utf-8") as handle:
         source = handle.read()
     assert "from .pe_rebuilder.plugin import register as _r" in source
-    assert "except ImportError:" in source
     tree = ast.parse(source)
     statements = [node for node in tree.body if not isinstance(node, ast.Expr)]
     assert len(statements) == 1 and isinstance(statements[0], ast.Try)
+    (handler,) = statements[0].handlers
+    assert isinstance(handler.type, ast.Name) and handler.type.id == "ImportError" and handler.name == "_exc"
+    guards = [node for node in handler.body if isinstance(node, ast.If)]
+    assert len(guards) == 1 and len(guards[0].body) == 1
+    reraise = guards[0].body[0]
+    assert isinstance(reraise, ast.Raise) and reraise.exc is None and not guards[0].orelse
+    assert "binaryninja" in ast.unparse(guards[0].test) and "__package__" in ast.unparse(guards[0].test)
+    assert not any(isinstance(node, ast.Pass) for node in handler.body)
 
 
 def test_package_version():
     from pe_rebuilder import __version__
 
-    assert __version__ == "1.0.0"
+    assert __version__ == "1.0.1"
 
 
 def test_test_layout():

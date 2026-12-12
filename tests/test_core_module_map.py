@@ -146,7 +146,7 @@ def test_version_2_documents():
     assert specs[0].needs_version_2 and not specs[1].needs_version_2 and not specs[2].needs_version_2
     text = dump_module_map(specs)
     assert json.loads(text)["version"] == 2 and parse_module_map(text) == specs
-    assert json.loads(dump_module_map(specs[1:]))["version"] == 1  # still readable by version 1.0
+    assert json.loads(dump_module_map(specs[1:]))["version"] == 1  # a format-version-1 document
 
 
 @pytest.mark.parametrize(

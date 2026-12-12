@@ -60,6 +60,8 @@ MAX_SCAN_MATCHES = 4 * MAX_IMPORT_ENTRIES
 MAX_TRACE_CANDIDATES = 0x4000
 """At most this many distinct slot values are traced from ``trace_ranges``."""
 _CHUNK_SLOTS = 1 << 16
+_SEED_POLL = 1024
+"""Seed slots traced between two cancellation checks."""
 
 
 @dataclass(frozen=True)
@@ -279,15 +281,18 @@ def _find_matches(
     progress: Optional[ProgressCallback],
     is_cancelled: Optional[CancelCallback],
     value_ranges: Optional[_ValueRanges] = None,
-) -> tuple[list[tuple[int, int, int]], list[tuple[int, int, int]]]:
+) -> tuple[list[tuple[int, int, int]], list[tuple[int, int, int]], bool]:
     """Exact matches and, when ``value_ranges`` is given, the other slots whose
-    value lies in it: both as ``(rva, value, span index)``."""
+    value lies in it: both as ``(rva, value, span index)``.  The second list
+    stops at :data:`MAX_SCAN_MATCHES` slots; the third value says whether it
+    was cut short."""
     typecode = _array_typecode(pointer_size)
     swap = sys.byteorder != "little"
     total = sum((end - start) // pointer_size for start, end in spans)
     done = 0
     matches: list[tuple[int, int, int]] = []
     in_ranges: list[tuple[int, int, int]] = []
+    truncated = False
     for span_index, (start, end) in enumerate(spans):
         position = start
         while position < end:
@@ -305,16 +310,19 @@ def _find_matches(
                 )
             for index in hits:
                 matches.append((position + index * pointer_size, values[index], span_index))
-            if value_ranges:
+            if value_ranges and not truncated:
                 low, high = value_ranges.low, value_ranges.high
                 for index, value in enumerate(values):
                     if low <= value < high and value not in lookup and value in value_ranges:
+                        if len(in_ranges) >= MAX_SCAN_MATCHES:
+                            truncated = True  # the rest is not traced (reported as a limited trace)
+                            break
                         in_ranges.append((position + index * pointer_size, value, span_index))
             done += (stop - position) // pointer_size
             if progress is not None:
                 progress(done, total)
             position = stop
-    return matches, in_ranges
+    return matches, in_ranges, truncated
 
 
 def _choose(rvas: list[int], candidates: list[tuple[Candidate, ...]], pointer_size: int) -> list[Candidate]:
@@ -443,10 +451,22 @@ def _trace_hits(
         if target is None:
             return False
         hits[rva] = (rva, value, span, target)
+        if len(hits) > MAX_SCAN_MATCHES:
+            raise ScanError(f"more than {MAX_SCAN_MATCHES} slots match known exports; restrict the scanned ranges")
         return True
 
+    # The seed ranges (normally the IAT data directory) are traced slot by slot,
+    # up to a budget: a directory that spans the whole image must not trace
+    # every value in it.
+    budget = 2 * MAX_IMPORT_ENTRIES
+    seeded = 0
     for start, end in seeds:
         for rva in range(-(-start // pointer_size) * pointer_size, end - pointer_size + 1, pointer_size):
+            if seeded >= budget:
+                break
+            seeded += 1
+            if is_cancelled is not None and seeded % _SEED_POLL == 0 and is_cancelled():
+                raise Cancelled("IAT scan cancelled")
             attempt(rva)
     for rva, _value, _span in in_ranges:
         if is_cancelled is not None and is_cancelled():
@@ -501,9 +521,11 @@ def find_iat_runs(
 
     ``tracer(value)`` returns the export address a slot value leads to through
     redirection stubs, or None; it is tried on the slots described in the
-    module docstring.  ``seed_ranges`` are RVA ranges, ``trace_ranges``
+    module docstring.  ``seed_ranges`` are RVA ranges (at most twice
+    ``MAX_IMPORT_ENTRIES`` of their slots are traced), ``trace_ranges``
     absolute address ranges; at most ``trace_limit`` distinct values from
-    ``trace_ranges`` are traced.
+    ``trace_ranges`` are traced, from at most :data:`MAX_SCAN_MATCHES` slots
+    (``trace_limited`` says when either limit cut the tracing short).
 
     ``progress(done, total)`` is called after every chunk and ``is_cancelled()``
     before it; a true result raises :class:`Cancelled`.
@@ -529,7 +551,7 @@ def find_iat_runs(
     value_ranges = _ValueRanges(_check_pairs(trace_ranges, "trace_ranges")) if tracer is not None else None
     if not lookup or not spans:
         return IATScanResult(size, image_base, ())
-    exact, in_ranges = _find_matches(blob, spans, lookup, size, progress, is_cancelled, value_ranges)
+    exact, in_ranges, ranges_truncated = _find_matches(blob, spans, lookup, size, progress, is_cancelled, value_ranges)
     tracing: Optional[_Tracing] = None
     if tracer is not None:
         tracing = _Tracing(tracer, lookup, trace_limit)
@@ -558,7 +580,7 @@ def find_iat_runs(
         image_base,
         tuple(runs),
         traced_attempts=tracing.attempts if tracing is not None else 0,
-        trace_limited=tracing.limited if tracing is not None else False,
+        trace_limited=(tracing.limited or ranges_truncated) if tracing is not None else False,
     )
 
 

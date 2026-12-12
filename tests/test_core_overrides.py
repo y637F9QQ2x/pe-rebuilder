@@ -159,7 +159,7 @@ def test_overrides_for_another_module():
     parsed = parse_import_overrides(text)
     assert parsed.module == "unpacked.dll" and parsed.imports == {0x3000: ("KERNEL32.dll", "CreateFileW")}
     assert parse_import_overrides(dump_import_overrides([])).module == ""
-    assert json.loads(dump_import_overrides([]))["version"] == 1  # still readable by version 1.0
+    assert json.loads(dump_import_overrides([]))["version"] == 1  # a format-version-1 document
     assert parse_import_overrides(json.dumps({"format": FORMAT, "version": 2, "slots": {}})).module == ""
     assert parse_import_overrides(json.dumps({"format": FORMAT, "version": 2, "module": " image_7ff0000 "})).module == (
         "image_7ff0000"

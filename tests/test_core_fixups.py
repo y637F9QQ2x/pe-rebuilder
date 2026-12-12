@@ -138,6 +138,105 @@ def test_problem_list_and_entry_count_are_bounded(monkeypatch):
     assert any("more than 3 relocations" in problem for problem in _report(image).problems)
 
 
+def test_one_huge_block_stops_at_the_pointer_cap(monkeypatch):
+    """The cap holds inside a block: one block of 100,000 entries stops at the
+    1000th pointer instead of building the whole list first."""
+    monkeypatch.setattr(fixups, "MAX_RELOCATION_ENTRIES", 1000)
+    image = Image(rdata=0x40000)
+    data = image.rva[".data"]
+    image.pointer(data, image.base + 0x1000)
+    _relocations(image, [(data, [(DIR64, 0)] * 100000)])
+    reads = []
+    original = fixups._u
+
+    def counting(blob, offset, size):
+        reads.append(offset)
+        return original(blob, offset, size)
+
+    monkeypatch.setattr(fixups, "_u", counting)
+    values = fixups.relocated_pointers(image.bytes(), parse_pe_header(image.bytes()))
+    assert values == [image.base + 0x1000] * 1000
+    assert len(reads) == 1000  # stopped early, not after the whole block
+
+
+def test_absolute_entries_count_against_the_entry_cap(monkeypatch):
+    """ABSOLUTE (padding) entries are walked too: a block made only of them
+    must not loop without bound."""
+    monkeypatch.setattr(fixups, "MAX_RELOCATION_SLOTS", 1000)
+    image = Image(rdata=0x2000)
+    _relocations(image, [(0x1000, [(0, 0)] * 3000)])
+    report = _report(image)
+    assert report.fatal and any("more than 1000 relocation entries" in problem for problem in report.problems)
+    assert report.entries == 0  # the count of real (non-ABSOLUTE) entries keeps its meaning
+    data = image.rva[".data"]
+    image.pointer(data, image.base + 0x1000)
+    _relocations(image, [(data, [(0, 0)] * 999 + [(DIR64, 0)] * 10)])
+    assert fixups.relocated_pointers(image.bytes(), parse_pe_header(image.bytes())) == [image.base + 0x1000]
+    _relocations(image, [(data, [(0, 0)] * 998 + [(DIR64, 0)] * 2)])  # exactly at the cap: all walked
+    assert not _report(image).fatal and _report(image).entries == 2
+
+
+def test_relocations_of_an_image_with_many_sections_are_checked_quickly():
+    """200,000 relocation targets in an image with 1024 sections: each target's
+    section is found by binary search, not by a walk over the table (which
+    took minutes)."""
+    import time
+
+    from pe_rebuilder.core.constants import MACHINE_AMD64
+    from pe_rebuilder.core.pe_parser import DataDirectory, PEHeader, Section
+
+    count = 1024
+    sections = [Section(f"s{index}", 0x1000 * (index + 1), 0x1000, 0, 0x1000, 0x40000040) for index in range(count)]
+    sections.reverse()  # the targets are in the first sections: the last ones in table order
+    directory_rva = 0x1000 * (count + 1)
+    body = b"".join(struct.pack("<H", (DIR64 << 12) | (8 * index)) for index in range(500))
+    raw = b"".join(struct.pack("<II", 0x1000 * (1 + block % 200), 8 + len(body)) + body for block in range(400))
+    blob = bytearray(directory_rva + len(raw))
+    blob[directory_rva:] = raw
+    directories = [DataDirectory()] * 16
+    directories[5] = DataDirectory(directory_rva, len(raw))
+    header = PEHeader(
+        machine=MACHINE_AMD64, sections=sections, entry_point=0, image_base=0x140000000, file_alignment=0x200,
+        section_alignment=0x1000, size_of_image=len(blob), data_directories=directories,
+    )
+    started = time.monotonic()
+    report = analyze_relocations(bytes(blob), header, header.image_base)
+    assert time.monotonic() - started < 30
+    assert (report.blocks, report.entries, report.pointer_entries) == (400, 200000, 200000)
+    assert len(report.sections) == 200 and not report.fatal
+
+
+def test_relocation_analysis_can_be_cancelled(monkeypatch):
+    from pe_rebuilder.core.errors import Cancelled
+
+    monkeypatch.setattr(fixups, "_CANCEL_POLL", 4)
+    image = Image()
+    data = image.rva[".data"]
+    _relocations(image, [(data, [(DIR64, 8 * index) for index in range(10)])])
+    header = parse_pe_header(image.bytes())
+    with pytest.raises(Cancelled):
+        analyze_relocations(image.bytes(), header, image.base, is_cancelled=lambda: True)
+    assert analyze_relocations(image.bytes(), header, image.base, is_cancelled=lambda: False).entries == 10
+
+
+def test_code_data_is_found_in_the_last_window(monkeypatch):
+    """The non-zero test of code sections runs in windows; a section whose only
+    non-zero byte is in its last window still has data."""
+    monkeypatch.setattr(fixups, "_DATA_WINDOW", 64)
+    image = Image()
+    text, data = image.rva[".text"], image.rva[".data"]
+    image.write(text, bytes(0x400))
+    image.pointer(data, image.base + 0x1000)
+    _relocations(image, [(data, [(DIR64, 0)])])
+    assert _report(image).uncovered_code == ()  # .text is all zeros
+    image.write(text + 0x3FF, b"\x01")  # the last byte of the last window
+    assert _report(image).uncovered_code == (".text",)
+    image.write(text + 0x3FF, b"\x00")
+    image.write(text + 0x40, b"\x01")  # the first byte of the second window
+    assert _report(image).uncovered_code == (".text",)
+    assert fixups._has_data(b"\x00" * 200 + b"\x05", 0, 201) and not fixups._has_data(b"\x00" * 200 + b"\x05", 0, 200)
+
+
 # ------------------------------------------------------------------------ TLS
 
 

@@ -19,6 +19,9 @@ import pytest
 from pe_rebuilder.core.checksum import checksum_field_offset, ones_complement_fold, pe_checksum, word_sum
 from pe_rebuilder.core.errors import ParseError
 
+SYSTEM_ROOT = os.environ.get("SystemRoot", r"C:\Windows")
+"""Read when the module is imported: during the tests SystemRoot points at an empty directory (conftest)."""
+
 
 def _stream(seed: bytes, size: int) -> bytearray:
     out = bytearray()
@@ -119,6 +122,35 @@ def test_fold_and_word_sum():
     assert word_sum(bytearray(b"\xff\xff")) == 0xFFFF
 
 
+def _whole_buffer_word_sum(data: bytes) -> int:
+    """word_sum as one array over the whole buffer (the reference)."""
+    import array
+
+    padded = data + b"\x00" * (len(data) % 2)
+    words = array.array("H")
+    words.frombytes(padded)
+    if sys.byteorder != "little":  # pragma: no cover - big-endian hosts
+        words.byteswap()
+    return sum(words)
+
+
+def test_chunked_word_sum_equals_the_whole_buffer_sum(monkeypatch):
+    """The sum runs over 1 MiB slices (so it does not hold the GIL for a whole
+    large file); the result must be the one sum over the whole buffer."""
+    from pe_rebuilder.core import checksum
+
+    rng = random.Random(42)
+    for size in ((1 << 20) - 3, (1 << 20) - 2, (1 << 20) - 1, 1 << 20, (1 << 20) + 1, (1 << 20) + 2, (2 << 20) + 1):
+        data = rng.randbytes(size)
+        assert word_sum(data) == _whole_buffer_word_sum(data), size
+    assert word_sum(b"") == 0
+    monkeypatch.setattr(checksum, "SUM_CHUNK", 6)  # many slices, and an odd byte in the last one
+    for size in range(0, 40):
+        data = rng.randbytes(size)
+        assert word_sum(data) == _whole_buffer_word_sum(data), size
+        assert pe_checksum(data) == _reference(data)
+
+
 def test_field_offset_detection():
     data = _vector(b"x", 0x200, 0x80, 0x20B, 0)
     assert checksum_field_offset(data) == 0x80 + 24 + 64
@@ -164,7 +196,7 @@ def test_live_checksummappedfile():
 @pytest.mark.skipif(sys.platform != "win32", reason="needs the Windows system directory")
 @pytest.mark.parametrize("name", ["kernel32.dll", "ntdll.dll", "user32.dll"])
 def test_system_binaries_have_the_checksum_microsoft_computed(name):
-    path = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", name)
+    path = os.path.join(SYSTEM_ROOT, "System32", name)
     if not os.path.isfile(path):
         pytest.skip(f"{path} is missing")
     with open(path, "rb") as handle:

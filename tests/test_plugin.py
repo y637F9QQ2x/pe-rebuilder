@@ -29,7 +29,7 @@ def live():
     view = bn.FakeBinaryView(process.regions(), file=bn.FakeFileMetadata("C:\\db\\packed.bndb", MAIN_PATH))
     modules = [debugger.DebugModule(MAIN_PATH, "packed.exe", process.main_base, process.main.size_of_image)]
     for dll, (built, base, _) in process.dlls.items():
-        modules.append(debugger.DebugModule(f"C:\\Windows\\System32\\{dll}", dll, base, built.size_of_image))
+        modules.append(debugger.DebugModule(f"Z:\\nonexistent\\System32\\{dll}", dll, base, built.size_of_image))
     debugger.attach(view, modules=modules)
     plugin._register_settings()
     return process, view

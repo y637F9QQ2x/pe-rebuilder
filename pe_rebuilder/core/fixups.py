@@ -17,6 +17,7 @@ Nothing here raises for malformed input; problems are reported.
 from __future__ import annotations
 
 import struct
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Callable, Optional
@@ -33,6 +34,7 @@ from .constants import (
     SCN_CNT_CODE,
     SCN_MEM_EXECUTE,
 )
+from .errors import Cancelled
 from .pe_parser import PEHeader
 
 __all__ = [
@@ -54,13 +56,19 @@ __all__ = [
 ]
 
 Patch = tuple[int, bytes]
+CancelCallback = Callable[[], bool]
 
 COOKIE_DEFAULT_32 = 0xBB40E64E
 COOKIE_DEFAULT_64 = 0x00002B992DDFA232
 GUARD_CF_INSTRUMENTED = 0x100
 MAX_RELOCATION_ENTRIES = 1 << 22
+MAX_RELOCATION_SLOTS = 2 * MAX_RELOCATION_ENTRIES
+"""Most 16-bit relocation entries walked, ABSOLUTE (padding) entries included."""
 MAX_TLS_CALLBACKS = 256
 _MAX_PROBLEMS = 8
+_CANCEL_POLL = 1 << 16
+_DATA_WINDOW = 1 << 20
+"""Bytes tested for non-zero data per C-level call (see :func:`_has_data`)."""
 
 # Relocation types: IMAGE_REL_BASED_ABSOLUTE, HIGH, LOW, HIGHLOW, HIGHADJ, DIR64.
 _ABSOLUTE, _HIGH, _LOW, _HIGHLOW, _HIGHADJ, _DIR64 = 0, 1, 2, 3, 4, 10
@@ -74,6 +82,17 @@ def _u(blob: bytes, offset: int, size: int) -> Optional[int]:
     if offset < 0 or offset + size > len(blob):
         return None
     return int.from_bytes(blob[offset : offset + size], "little")
+
+
+def _has_data(blob: bytes, start: int, stop: int) -> bool:
+    """True when ``blob[start:stop]`` holds a non-zero byte.  The test runs over
+    windows of :data:`_DATA_WINDOW` bytes, so no single C-level call scans a
+    whole large section (which would hold the GIL for a long time)."""
+    for window in range(start, stop, _DATA_WINDOW):
+        end = min(stop, window + _DATA_WINDOW)
+        if blob.count(0, window, end) != end - window:
+            return True
+    return False
 
 
 # ----------------------------------------------------------------- relocations
@@ -116,9 +135,15 @@ class RelocationReport:
         return self.fatal or self.mismatched
 
 
-def analyze_relocations(image: Buffer, header: PEHeader, image_base: int) -> RelocationReport:
+def analyze_relocations(
+    image: Buffer, header: PEHeader, image_base: int, *, is_cancelled: Optional[CancelCallback] = None
+) -> RelocationReport:
     """Validate the base relocation directory of the memory image ``image``
-    loaded at ``image_base`` (see :class:`RelocationReport`)."""
+    loaded at ``image_base`` (see :class:`RelocationReport`).
+
+    At most :data:`MAX_RELOCATION_SLOTS` 16-bit entries are walked (ABSOLUTE
+    padding included); more make the directory fatal.  ``is_cancelled()`` is
+    polled every 65,536 entries; a true result raises :class:`.errors.Cancelled`."""
     blob = bytes(image)
     directory = header.directory(DIR_BASERELOC)
     if not directory.is_present:
@@ -140,9 +165,11 @@ def analyze_relocations(image: Buffer, header: PEHeader, image_base: int) -> Rel
     valid_types = _VALID_TYPES.get(header.machine)
     pointer_width = header.pointer_size
     blocks = entries = pointer_entries = in_image = 0
+    scanned = 0
+    exhausted = False
     target_sections: set[str] = set()
     position = start
-    while position + 8 <= end:
+    while position + 8 <= end and not exhausted:
         page, size = struct.unpack_from("<II", blob, position)
         if size < 8 or size % 2 or position + size > end:
             problem(f"the block at RVA {position:#x} has an invalid size {size:#x}", is_fatal=True)
@@ -155,6 +182,13 @@ def analyze_relocations(image: Buffer, header: PEHeader, image_base: int) -> Rel
         count = (size - 8) // 2
         index = 0
         while index < count:
+            scanned += 1
+            if scanned > MAX_RELOCATION_SLOTS:
+                problem(f"more than {MAX_RELOCATION_SLOTS} relocation entries", is_fatal=True)
+                exhausted = True
+                break
+            if is_cancelled is not None and scanned % _CANCEL_POLL == 0 and is_cancelled():
+                raise Cancelled("relocation analysis cancelled")
             entry = struct.unpack_from("<H", blob, position + 8 + 2 * index)[0]
             index += 1
             kind, offset = entry >> 12, entry & 0xFFF
@@ -193,8 +227,7 @@ def analyze_relocations(image: Buffer, header: PEHeader, image_base: int) -> Rel
     code_with_data = []
     for section in header.sections:
         if section.characteristics & (SCN_MEM_EXECUTE | SCN_CNT_CODE):
-            content = blob[section.vaddr : section.vaddr + section.virtual_extent]
-            if content.strip(b"\x00"):
+            if _has_data(blob, section.vaddr, min(len(blob), section.vaddr + section.virtual_extent)):
                 code_with_data.append(section.name)
     uncovered = tuple(name for name in code_with_data if name not in target_sections)
     entry_section = header.section_for_rva(header.entry_point) if header.entry_point else None
@@ -222,7 +255,9 @@ def relocated_pointers(image: Buffer, header: PEHeader) -> list[int]:
     (HIGHLOW and DIR64 entries as wide as a pointer), in directory order.
 
     The walk stops at the first block the loader would reject; targets outside
-    the image are skipped."""
+    the image are skipped.  It stops after :data:`MAX_RELOCATION_ENTRIES`
+    values or :data:`MAX_RELOCATION_SLOTS` 16-bit entries (ABSOLUTE padding
+    included) and returns what it found up to there."""
     blob = bytes(image)
     directory = header.directory(DIR_BASERELOC)
     if not directory.is_present:
@@ -230,20 +265,26 @@ def relocated_pointers(image: Buffer, header: PEHeader) -> list[int]:
     end = min(directory.rva + directory.size, len(blob))
     width = header.pointer_size
     values: list[int] = []
+    scanned = 0
     position = directory.rva
-    while position + 8 <= end and len(values) < MAX_RELOCATION_ENTRIES:
+    while position + 8 <= end:
         page, size = struct.unpack_from("<II", blob, position)
         if size < 8 or size % 2 or position + size > end:
             break
         for index in range((size - 8) // 2):
+            scanned += 1
+            if scanned > MAX_RELOCATION_SLOTS:
+                return values
             entry = struct.unpack_from("<H", blob, position + 8 + 2 * index)[0]
             kind, target = entry >> 12, page + (entry & 0xFFF)
             if kind in (_HIGHLOW, _DIR64) and _WIDTH[kind] >= width:
                 value = _u(blob, target, width)
                 if value is not None:
                     values.append(value)
+                    if len(values) >= MAX_RELOCATION_ENTRIES:
+                        return values
         position += size
-    return values[:MAX_RELOCATION_ENTRIES]
+    return values
 
 
 MIN_INFERENCE_POINTERS = 8
@@ -252,28 +293,77 @@ INFERENCE_QUORUM = 0.9
 """Share of the relocated pointers that must point into the image at the
 inferred base."""
 MAX_BASE_CANDIDATES = 4096
+MAX_FUNCTION_STARTS = 1 << 21
+"""Most exception directory records read to break a tie between bases."""
+MAX_TIE_BREAK_WORK = 1 << 24
+"""Most (tied base, function start or pointer value) pairs compared to break a
+tie; above it the tie is not broken and no base is inferred."""
 _BASE_ALIGNMENTS = (0x10000, PAGE_SIZE)
 
 
-def _plausible(rva: int, header: PEHeader) -> bool:
-    """A relocated pointer may point at the image base (``__ImageBase``) or
-    into a section, not into the rest of the headers."""
-    return rva == 0 or header.section_for_rva(rva) is not None
+def _plausible_spans(header: PEHeader, size: int) -> list[tuple[int, int]]:
+    """The sorted, merged ``[start, end)`` RVA ranges of the sections, clipped
+    to ``[0, size)``: where a relocated pointer may point besides the image base
+    (``__ImageBase``), not into the rest of the headers."""
+    merged: list[list[int]] = []
+    clipped = ((section.vaddr, min(section.vaddr + section.virtual_extent, size)) for section in header.sections)
+    for start, end in sorted(clipped):
+        if end <= start:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [(start, end) for start, end in merged]
 
 
 def _function_starts(blob: bytes, header: PEHeader) -> frozenset[int]:
     """The function start RVAs (BeginAddress) the exception directory lists
-    inside the image."""
+    inside the image (from its first :data:`MAX_FUNCTION_STARTS` records)."""
     directory = header.directory(DIR_EXCEPTION)
     if not directory.is_present:
         return frozenset()
     stride = 12 if header.machine == MACHINE_AMD64 else 8
-    end = min(directory.rva + directory.size, len(blob))
+    end = min(directory.rva + directory.size, len(blob), directory.rva + stride * MAX_FUNCTION_STARTS)
     starts = (struct.unpack_from("<I", blob, at)[0] for at in range(directory.rva, end - 3, stride))
     return frozenset(start for start in starts if 0 < start < len(blob))
 
 
-def infer_load_base(image: Buffer, header: PEHeader, *, preferred: Optional[int] = None) -> Optional[int]:
+def _break_tie(
+    blob: bytes,
+    header: PEHeader,
+    values: list[int],
+    winners: list[int],
+    is_cancelled: Optional[CancelCallback],
+) -> Optional[list[int]]:
+    """The tied bases at which the most relocated pointers land on function
+    starts the exception directory lists (all of them when none does), or None
+    when comparing them would take too much work."""
+    starts = _function_starts(blob, header)
+    multiplicity: dict[int, int] = {}
+    for value in values:
+        multiplicity[value] = multiplicity.get(value, 0) + 1
+    if len(winners) * min(len(starts), len(multiplicity)) > MAX_TIE_BREAK_WORK:
+        return None
+    hits: dict[int, int] = {}
+    for base in winners:
+        if is_cancelled is not None and is_cancelled():
+            raise Cancelled("load base inference cancelled")
+        if len(starts) <= len(multiplicity):
+            hits[base] = sum(multiplicity.get(base + start, 0) for start in starts)
+        else:
+            hits[base] = sum(count for value, count in multiplicity.items() if value - base in starts)
+    most = max(hits.values())
+    return [base for base in winners if hits[base] == most] if most else winners
+
+
+def infer_load_base(
+    image: Buffer,
+    header: PEHeader,
+    *,
+    preferred: Optional[int] = None,
+    is_cancelled: Optional[CancelCallback] = None,
+) -> Optional[int]:
     """The address the image was relocated to, inferred from the values of
     its relocated pointers, or None when they do not tell.
 
@@ -287,7 +377,8 @@ def infer_load_base(image: Buffer, header: PEHeader, *, preferred: Optional[int]
     then at page alignment; when several bases fit equally well, the one at
     which the most pointers land on function starts the exception directory
     lists wins, and when that does not tell either (or none is aligned), the
-    result is None."""
+    result is None.  ``is_cancelled()`` is polled for every candidate base; a
+    true result raises :class:`.errors.Cancelled`."""
     blob = bytes(image)
     values = sorted(relocated_pointers(blob, header))
     count = len(values)
@@ -297,7 +388,8 @@ def infer_load_base(image: Buffer, header: PEHeader, *, preferred: Optional[int]
     quorum = max(1, int(count * INFERENCE_QUORUM + 0.999999))
 
     def inside(base: int) -> int:
-        return sum(1 for value in values if base <= value < base + size)
+        """Pointers in ``[base, base + size)``."""
+        return bisect_left(values, base + size) - bisect_left(values, base)
 
     if preferred is not None and inside(preferred) >= quorum:
         return preferred
@@ -321,6 +413,20 @@ def infer_load_base(image: Buffer, header: PEHeader, *, preferred: Optional[int]
             intervals[-1][1] = max(intervals[-1][1], last)
         else:
             intervals.append([first, last])
+    # A pointer at RVA r = value - base counts when 0 <= r < size and r is 0 or
+    # inside a section: that is the pointers in [base + start, base + end) for
+    # each merged section span, plus those equal to base when no span covers 0.
+    spans = _plausible_spans(header, size)
+    zero_covered = bool(spans) and spans[0][0] == 0
+
+    def score(base: int) -> int:
+        total = 0
+        for start, end in spans:
+            total += bisect_left(values, base + end) - bisect_left(values, base + start)
+        if not zero_covered:
+            total += bisect_right(values, base) - bisect_left(values, base)
+        return total
+
     for alignment in _BASE_ALIGNMENTS:
         candidates: list[int] = []
         for first, last in intervals:
@@ -334,17 +440,17 @@ def infer_load_base(image: Buffer, header: PEHeader, *, preferred: Optional[int]
             continue
         scored: dict[int, int] = {}
         for base in candidates:
-            scored[base] = sum(
-                1 for value in values if base <= value < base + size and _plausible(value - base, header)
-            )
+            if is_cancelled is not None and is_cancelled():
+                raise Cancelled("load base inference cancelled")
+            scored[base] = score(base)
         # (A preferred base among them would have met the quorum above.)
         top = max(scored.values())
-        winners = sorted(base for base, score in scored.items() if score == top)
+        winners = sorted(base for base, points in scored.items() if points == top)
         if len(winners) > 1:  # break a tie with the pointers that land on function starts
-            starts = _function_starts(blob, header)
-            hits = {base: sum(1 for value in values if value - base in starts) for base in winners}
-            most = max(hits.values())
-            winners = [base for base in winners if hits[base] == most] if most else winners
+            broken = _break_tie(blob, header, values, winners, is_cancelled)
+            if broken is None:
+                return None
+            winners = broken
         return winners[0] if len(winners) == 1 else None
     return None
 

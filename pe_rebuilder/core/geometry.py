@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Optional, Sequence
+from bisect import bisect_right
+from typing import Callable, Optional, Sequence
 
 from .constants import MAX_FILE_ALIGNMENT, MAX_SECTION_ALIGNMENT, MIN_FILE_ALIGNMENT, PAGE_SIZE
 from .errors import LayoutError, PERebuilderError
@@ -14,6 +15,7 @@ __all__ = [
     "check_section_order",
     "is_low_alignment",
     "next_section_rva",
+    "slot_section_finder",
     "virtual_end",
 ]
 
@@ -53,6 +55,45 @@ def check_alignments(
 def virtual_end(section: Section, section_alignment: int) -> int:
     """First RVA after the section's aligned virtual extent."""
     return section.vaddr + align_up(section.virtual_extent, section_alignment)
+
+
+def slot_section_finder(sections: Sequence[Section], section_alignment: int, size: int) -> Callable[[int], int]:
+    """``find(rva)``: the index of the first section (in table order) with
+    ``vaddr <= rva`` and ``rva + size <= virtual_end(section, section_alignment)``
+    - the section whose aligned extent holds a ``size``-byte slot at ``rva`` -
+    or -1 when there is none.
+
+    The table of elementary ``[vaddr, virtual end)`` intervals is built once, so
+    each lookup is a binary search instead of a walk over every section; the
+    result is the same for unsorted and overlapping section tables."""
+    ends = [virtual_end(section, section_alignment) for section in sections]
+    points: set[int] = set()
+    for section, end in zip(sections, ends):
+        if end > section.vaddr:
+            points.add(section.vaddr)
+            points.add(end)
+    bounds = sorted(points)
+    covering: list[list[int]] = [[] for _ in bounds]
+    for index, (section, end) in enumerate(zip(sections, ends)):  # table order
+        if end <= section.vaddr:
+            continue
+        first = bisect_right(bounds, section.vaddr) - 1
+        stop = bisect_right(bounds, end) - 1
+        for position in range(first, stop):
+            covering[position].append(index)
+    table = tuple(tuple(indexes) for indexes in covering)
+
+    def find(rva: int) -> int:
+        position = bisect_right(bounds, rva) - 1
+        if position < 0:
+            return -1
+        limit = rva + size
+        for index in table[position]:
+            if ends[index] >= limit:
+                return index
+        return -1
+
+    return find
 
 
 def check_section_order(

@@ -23,7 +23,7 @@ MAIN_PATH = "C:\\samples\\packed.exe"
 def _modules(process):
     modules = [debugger.DebugModule(MAIN_PATH, "packed.exe", process.main_base, process.main.size_of_image)]
     for dll, (built, base, _) in process.dlls.items():
-        modules.append(debugger.DebugModule(f"C:\\Windows\\System32\\{dll}", dll, base, built.size_of_image))
+        modules.append(debugger.DebugModule(f"Z:\\nonexistent\\System32\\{dll}", dll, base, built.size_of_image))
     return modules
 
 
@@ -83,6 +83,36 @@ def test_the_entry_point_is_remembered_only_after_the_save_dialog(live, tmp_path
     plugin.rebuild_command(view)
     assert _entry_point(third) == process.main.entry_rva
     assert "the header's AddressOfEntryPoint" in bn.reports[-1]["contents"]
+
+
+def test_an_entry_point_is_not_remembered_when_nothing_is_written(live, tmp_path):
+    """Declining "Write anyway?" writes nothing, so nothing is remembered."""
+    process, view = live
+    image = bytearray(process.image)
+    for rva in process.expected:
+        struct.pack_into("<Q", image, rva, 0)
+    view.write(process.main_base, bytes(image))
+    output = tmp_path / "declined.exe"
+    bn.queue_answers("get_save_filename_input", str(output))
+    plugin.rebuild_with_oep_here(view, process.main_base + 0x1010)  # "Write anyway?" is answered No
+    assert "Write declined.exe anyway?" in bn.message_boxes[-1]["text"]
+    assert not output.exists() and "oep_rva" not in adapter.load_state(view)
+
+
+def test_an_entry_point_is_not_remembered_when_the_rebuild_fails(live, tmp_path, monkeypatch):
+    from pe_rebuilder.core.errors import BuildError
+
+    process, view = live
+
+    def failing(*args, **kwargs):
+        raise BuildError("the self-check failed")
+
+    monkeypatch.setattr(adapter, "rebuild_view", failing)
+    output = tmp_path / "failed.exe"
+    bn.queue_answers("get_save_filename_input", str(output))
+    plugin.rebuild_with_oep_here(view, process.main_base + 0x1010)
+    assert "the self-check failed" in bn.log.find("error")[-1]
+    assert not output.exists() and "oep_rva" not in adapter.load_state(view)
 
 
 def test_a_remembered_entry_point_outside_the_image_is_reported(live, tmp_path):
@@ -180,23 +210,32 @@ def test_rebuild_pe_at_an_address(live, offline, tmp_path):
     plugin.rebuild_at_address_command(view)
     assert "no PE image" in bn.log.find("error")[-1]
     _, raw = offline()
+    unwritten = tmp_path / "unwritten.exe"
     bn.queue_answers("get_address_input", 0)
     bn.queue_answers("get_choice_input", 0, 0)  # the ImageBase in its headers, the header's entry point
+    bn.queue_answers("get_save_filename_input", str(unwritten))
     plugin.rebuild_at_address_command(raw)  # no exports and no import directory
     assert "No export information" in bn.log.find("error")[-1]
+    assert not unwritten.exists()
 
 
 # -------------------------------------------------- safer rebuild behaviour
 
 
-def test_no_export_information_stops_before_the_save_dialog(offline):
+def test_no_export_information_stops_before_writing(offline, tmp_path):
+    """Whether the import directory in memory can replace the missing export
+    information is checked in the background task (it reads the whole image),
+    so the error comes after the save dialog - and nothing is written."""
     _, raw = offline()
+    output = tmp_path / "none.exe"
+    bn.queue_answers("get_save_filename_input", str(output))
     plugin.rebuild_command(raw)
     assert bn.log.find("error")[-1] == (
         "Rebuild PE: No export information: connect the debugger, or load a module map with PE Rebuilder > "
         "Load Module Map..."
     )
-    assert not [name for name, _ in bn.interaction_calls if name == "get_save_filename_input"]
+    assert not output.exists()
+    assert not adapter.session_lock(raw).locked()
 
 
 def test_an_intact_import_directory_is_enough_offline(offline, tmp_path):

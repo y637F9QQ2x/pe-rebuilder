@@ -24,7 +24,7 @@ MAIN_PATH = "C:\\samples\\packed.exe"
 def _modules(process):
     modules = [debugger.DebugModule(MAIN_PATH, "packed.exe", process.main_base, process.main.size_of_image)]
     for dll, (built, base, _) in process.dlls.items():
-        modules.append(debugger.DebugModule(f"C:\\Windows\\System32\\{dll}", dll, base, built.size_of_image))
+        modules.append(debugger.DebugModule(f"Z:\\nonexistent\\System32\\{dll}", dll, base, built.size_of_image))
     return modules
 
 
@@ -99,6 +99,59 @@ def test_rebuild_module_entry_point_choices(live, tmp_path):
     bn.queue_answers("get_choice_input", index)
     plugin.rebuild_module_command(view)  # the entry point prompt is cancelled
     assert len(bn.log.find("error")) == errors
+
+
+def _manually_relocated(loaded_at: int) -> bytes:
+    """An image whose headers say 0x140000000 but whose relocated pointers
+    were relocated to ``loaded_at`` (a manual mapper)."""
+    image = Image(base=0x140000000)
+    data, rdata, text = image.rva[".data"], image.rva[".rdata"], image.rva[".text"]
+    targets = [text, text + 0x10, rdata + 0x10, rdata + 0x200, data + 0x200, data + 0x300, data + 0x380, data + 0x3F8]
+    entries = b""
+    for index, rva in enumerate(targets):
+        image.pointer(data + 8 * index, loaded_at + rva)
+        entries += struct.pack("<H", (10 << 12) | (8 * index))
+    block = struct.pack("<II", data, 8 + len(entries)) + entries
+    image.write(rdata, block)
+    image.directory(DIR_BASERELOC, rdata, len(block))
+    return image.bytes()
+
+
+def test_a_raw_dumps_load_base_is_inferred_in_the_background(tmp_path, monkeypatch):
+    """The command callbacks do not read the whole image to infer the load
+    base of a Raw dump (image_source(..., infer_base=False)); the rebuild does
+    it in its background task, and the result is the same."""
+    plugin._register_settings()
+    loaded_at = 0x7FF6_1230_0000
+    raw = bn.FakeBinaryView([(0, _manually_relocated(loaded_at))], view_type="Raw",
+                            file=bn.FakeFileMetadata("d.bndb", "d.bin"))
+    adapter.store_text(raw, adapter.MODULE_MAP_KEY, json.dumps(
+        {"format": "pe-rebuilder-module-map", "version": 1,
+         "modules": [{"name": "k.dll", "base": "0x7ffa00000000", "exports": {"0x7ffa00001000": "F"}}]}
+    ))
+    calls = []
+    original = adapter.image_source
+
+    def spy(bv, **kwargs):
+        calls.append(kwargs)
+        return original(bv, **kwargs)
+
+    monkeypatch.setattr(adapter, "image_source", spy)
+    pending = original(raw, infer_base=False)
+    assert pending.load_base == 0x140000000 and pending.base_origin == adapter.BASE_PENDING
+    output = tmp_path / "dump.exe"
+    bn.queue_answers("get_save_filename_input", str(output))
+    bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.YesButton)  # it imports nothing: write anyway
+    plugin.rebuild_command(raw)
+    assert calls and all(call.get("infer_base") is False for call in calls)
+    assert _header(output).image_base == loaded_at
+    assert _header(output).directory(DIR_BASERELOC).is_present  # kept: they describe the image at that base
+    contents = bn.reports[-1]["contents"]
+    assert "Load base: inferred from its relocated pointers (its headers say ImageBase 0x140000000)" in contents
+    assert f"the image seems to be loaded at {loaded_at:#x}" in contents
+    plugin.scan_command(raw)
+    assert bn.reports[-1]["title"] == f"PE Rebuilder: IAT of the module at {loaded_at:#x}"
+    assert all(call.get("infer_base") is False for call in calls)
 
 
 def test_rebuild_at_address_offline_asks_for_the_load_base(tmp_path):

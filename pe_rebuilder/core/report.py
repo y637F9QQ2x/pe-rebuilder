@@ -8,6 +8,7 @@ Raw view, or a view that is not rebased), pass ``view_base`` to show both.
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from typing import Callable, Optional, Sequence, Union
 
 from .iat_analysis import IATAnalysis
@@ -149,6 +150,26 @@ def _as_analysis(scan: ScanInput) -> IATAnalysis:
     return scan if isinstance(scan, IATAnalysis) else IATAnalysis.from_scan(scan)
 
 
+class _EntriesByRva:
+    """The imported entries inside a run, found by binary search instead of a
+    walk over every entry for every run."""
+
+    def __init__(self, entries: Sequence[IATEntry]) -> None:
+        self.ordered = sorted(entries, key=lambda entry: entry.rva)
+        self.rvas = [entry.rva for entry in self.ordered]
+
+    def inside(self, start: int, end: int) -> list[IATEntry]:
+        """Entries with ``start <= rva < end``, in RVA order."""
+        return self.ordered[bisect_left(self.rvas, start) : bisect_left(self.rvas, end)]
+
+
+def _more(lines: list[str], count: int) -> None:
+    """After a plain-text section cut at :data:`MAX_REPORT_ROWS` lines, say
+    how many were left out."""
+    if count > MAX_REPORT_ROWS:
+        lines.append(f"... {count - MAX_REPORT_ROWS} more")
+
+
 def _modules_in_order(entries: Sequence[IATEntry]) -> list[str]:
     seen: list[str] = []
     for entry in entries:
@@ -216,15 +237,18 @@ def render_scan_markdown(
             f"| Run | {start_name} | {end_name} | Slots | Modules |",
             f"|---|{start_rule}|{end_rule}|---|---|",
         ]
-        for index, run in enumerate(analysis.runs, 1):
+        by_rva = _EntriesByRva(entries)
+        for index, run in enumerate(analysis.runs[:MAX_REPORT_ROWS], 1):
             # What is imported from the run's slots (after the import directory,
             # delay-load handling and overrides), not the raw scan's guesses.
-            inside = [entry for entry in entries if run.start_rva <= entry.rva < run.end_rva]
+            inside = by_rva.inside(run.start_rva, run.end_rva)
             modules = ", ".join(escape_markdown(module) for module in _modules_in_order(inside))
             lines.append(
                 f"| {index} | {addresses.cells(run.start_rva)} | {addresses.cells(run.end_rva)} | "
                 f"{len(inside)} | {modules} |"
             )
+        if len(analysis.runs) > MAX_REPORT_ROWS:
+            lines.append(f"\n{len(analysis.runs) - MAX_REPORT_ROWS} more runs are not shown.")
         lines.append("")
     if entries:
         name, rule = addresses.headers("Slot")
@@ -311,29 +335,40 @@ def render_scan_text(scan: ScanInput, *, title: str = "IAT scan", view_base: Opt
     if not analysis.entries:
         lines.append("No IAT slots were found. Likely causes:")
         lines += [f"  - {hint}" for hint in NOTHING_FOUND_HINTS]
-    for index, run in enumerate(analysis.runs, 1):
+    by_rva = _EntriesByRva(analysis.entries)
+    runs = analysis.runs
+    for index, run in enumerate(runs[:MAX_REPORT_ROWS], 1):
         # Like the Markdown report: the slots imported from the run, not the raw hits.
-        inside = [entry for entry in analysis.entries if run.start_rva <= entry.rva < run.end_rva]
+        inside = by_rva.inside(run.start_rva, run.end_rva)
         lines.append(
             f"run {index}: {addresses.plain(run.start_rva)}-{addresses.plain(run.end_rva)}, "
             f"{_plural(len(inside), 'slot')}"
         )
-    for entry in analysis.entries:
+    if len(runs) > MAX_REPORT_ROWS:
+        lines.append(f"{len(runs) - MAX_REPORT_ROWS} more runs are not shown.")
+    entries = analysis.entries
+    for entry in entries[:MAX_REPORT_ROWS]:
         lines.append(
             f"  {addresses.plain(entry.rva)} {_plain(entry.module)}!{_plain(entry.name)}"
             f" [{SOURCE_LABELS.get(entry.source, entry.source)}]"
         )
-    for rva, stub, target in analysis.scan.traced:
+    _more(lines, len(entries))
+    traced = analysis.scan.traced
+    for rva, stub, target in traced[:MAX_REPORT_ROWS]:
         lines.append(f"traced {addresses.plain(rva)}: stub {stub:#x} -> {target:#x}")
-    for rva, value in analysis.unresolved:
+    _more(lines, len(traced))
+    for rva, value in analysis.unresolved[:MAX_REPORT_ROWS]:
         lines.append(f"unresolved {addresses.plain(rva)}: {value:#x}")
-    for slot in analysis.rejected:
+    _more(lines, len(analysis.unresolved))
+    for slot in analysis.rejected[:MAX_REPORT_ROWS]:
         lines.append(f"rejected {addresses.plain(slot.rva)} {_plain(slot.display_name)}: {_plain(slot.reason)}")
-    for item in analysis.disagreements:
+    _more(lines, len(analysis.rejected))
+    for item in analysis.disagreements[:MAX_REPORT_ROWS]:
         lines.append(
             f"disagreement {addresses.plain(item.rva)}: import directory {_plain(item.directory)}, "
             f"slot value {_plain(item.scan)} ({item.value:#x})"
         )
+    _more(lines, len(analysis.disagreements))
     for item in analysis.delay:
         lines.append(
             f"delay-load {_plain(item.module)} at {addresses.plain(item.iat_rva)}: {item.action} ({_plain(item.detail)})"
@@ -517,7 +552,9 @@ def render_rebuild_text(
     for module, count in module_counts(result.imports):
         lines.append(f"  imports {_plain(module)}: {count}")
     addresses = _Addresses(result.image_base, view_base, None)
-    for rva, candidate, problem in _problem_rows(result):
+    rows = _problem_rows(result)
+    for rva, candidate, problem in rows[:MAX_REPORT_ROWS]:
         lines.append(f"not imported {addresses.plain(rva)} {_plain(candidate)}: {_plain(problem)}")
+    _more(lines, len(rows))
     lines += [f"note: {_plain(note)}" for note in result.warnings]
     return "\n".join(lines) + "\n"

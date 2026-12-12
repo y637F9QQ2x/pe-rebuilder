@@ -9,7 +9,9 @@ that the caller wants to repair (see :mod:`.rebuild`).
 
 from __future__ import annotations
 
+import functools
 import struct
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -172,12 +174,49 @@ class PEHeader:
             return self.data_directories[index]
         return DataDirectory()
 
+    @functools.cached_property
+    def _section_lookup(self) -> tuple[tuple[int, ...], tuple[Optional[Section], ...]]:
+        """``(bounds, owners)``: the sorted start and end RVAs of the sections'
+        virtual extents, and for each bound the first section in table order
+        that contains it (None for none).  Every RVA of ``[bounds[i],
+        bounds[i + 1])`` lies in the same sections, so ``owners[i]`` answers for
+        all of them.  Built once per header (a frozen dataclass: ``replace``
+        makes a new header with a fresh index)."""
+        points: set[int] = set()
+        for section in self.sections:
+            if section.virtual_extent > 0:
+                points.add(section.vaddr)
+                points.add(section.vaddr + section.virtual_extent)
+        bounds = sorted(points)
+        owners: list[Optional[Section]] = [None] * len(bounds)
+        # next_free[i]: the first index >= i whose owner is not decided yet
+        # (len(bounds) - 1, the largest end, never has one).
+        next_free = list(range(len(bounds)))
+
+        def free(index: int) -> int:
+            root = index
+            while next_free[root] != root:
+                root = next_free[root]
+            while next_free[index] != root:
+                next_free[index], index = root, next_free[index]
+            return root
+
+        for section in self.sections:  # table order: the first section wins
+            if section.virtual_extent <= 0:
+                continue
+            index = free(bisect_left(bounds, section.vaddr))
+            stop = bisect_left(bounds, section.vaddr + section.virtual_extent)
+            while index < stop:
+                owners[index] = section
+                next_free[index] = index + 1
+                index = free(index + 1)
+        return tuple(bounds), tuple(owners)
+
     def section_for_rva(self, rva: int) -> Optional[Section]:
         """The first section (in table order) whose virtual extent contains ``rva``."""
-        for section in self.sections:
-            if section.contains_rva(rva):
-                return section
-        return None
+        bounds, owners = self._section_lookup
+        index = bisect_right(bounds, rva) - 1
+        return owners[index] if 0 <= index < len(owners) else None
 
 
 def parse_pe_header(data: Buffer) -> PEHeader:
