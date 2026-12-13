@@ -61,7 +61,7 @@ def test_metadata_version(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.fullmatch(version)
-    assert version == "1.0.1" == __version__
+    assert version == "1.0.2" == __version__
 
 
 def test_types(manifest):

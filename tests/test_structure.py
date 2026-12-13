@@ -229,7 +229,7 @@ def test_entry_point_matches_the_template():
 def test_package_version():
     from pe_rebuilder import __version__
 
-    assert __version__ == "1.0.1"
+    assert __version__ == "1.0.2"
 
 
 def test_test_layout():

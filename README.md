@@ -395,6 +395,13 @@ thanks to their authors:
 - [pe-sieve](https://github.com/hasherezade/pe-sieve) by hasherezade
   (BSD-2-Clause) finds modified and implanted PE modules in a process and dumps
   them with their imports recovered.
+- [Fix stomped imports](https://github.com/nettitude/binja-fix-stomped-imports)
+  by LRQA Nettitude (MIT) recovers the imports of a stomped PE header inside
+  Binary Ninja from a pasted IAT dump.
+
+This extension works from the module already open in Binary Ninja or its
+debugger, finds the IAT by matching sections against export tables, and writes
+a new loadable PE file to disk.
 
 No code from these projects is used; this implementation follows the public
 [PE Format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
