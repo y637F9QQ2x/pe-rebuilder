@@ -24,7 +24,7 @@
     "Windows": "Install via the Extension Manager (Plugins > Manage Extensions)."
   },
   "dependencies": {},
-  "version": "1.0.2",
+  "version": "1.0.3",
   "author": "Kazuma Matsumoto",
   "minimumbinaryninjaversion": 10601
 }

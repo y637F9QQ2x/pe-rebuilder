@@ -287,6 +287,60 @@ def build_pe(
     return built
 
 
+SHARED_RAW_OFFSET = 0x200
+SHARED_FIRST_RVA = 0x1000
+SHARED_EXPORT_TARGET = 0x2000
+
+
+def shared_raw_data_pe(file_size: int, *, distinct_vas: bool, sections: int = 1024) -> bytes:
+    """A hostile PE32+ DLL of ``file_size`` bytes whose ``sections`` section
+    headers all map the file data from offset 0x200 with SizeOfRawData
+    0xFFFFFFFF: every section at RVA 0x1000 (``distinct_vas=False``), or at
+    consecutive RVAs that do not overlap, each as large as the file.
+
+    Section 0 maps file offset 0x200 at RVA 0x1000.  An export directory right
+    after the headers names one function, ``Probe`` (RVA 0x2000), of
+    ``probe.dll``; the file ends with the bytes ``TAIL``."""
+    e_lfanew, optional_size = 0x40, 112 + 8 * 16
+    table = e_lfanew + 24 + optional_size
+    header_size = align(table + 40 * sections, 0x200)
+    if file_size < header_size + 0x200:
+        raise ValueError("file_size leaves no room for the export directory")
+    stride = align(file_size, 0x1000)
+    data = bytearray(file_size)
+    data[0:2] = b"MZ"
+    struct.pack_into("<I", data, 0x3C, e_lfanew)
+    data[e_lfanew : e_lfanew + 4] = b"PE\0\0"
+    struct.pack_into("<HHIIIHH", data, e_lfanew + 4, MACHINE_AMD64, sections, 0, 0, 0, optional_size, 0x2022)
+    opt = e_lfanew + 24
+    struct.pack_into("<HBBIIIII", data, opt, 0x20B, 14, 0, 0, 0, 0, 0, 0)
+    struct.pack_into("<Q", data, opt + 24, 0x180000000)
+    struct.pack_into("<II", data, opt + 32, 0x1000, 0x200)
+    size_of_image = SHARED_FIRST_RVA + (sections * stride if distinct_vas else 0x20000000)
+    struct.pack_into("<IIIHH", data, opt + 56, size_of_image, header_size, 0, 2, 0)
+    struct.pack_into("<I", data, opt + 108, 16)
+    export = header_size
+    export_rva = export - SHARED_RAW_OFFSET + SHARED_FIRST_RVA
+    struct.pack_into("<II", data, opt + 112, export_rva, 0x100)
+    for index in range(sections):
+        vaddr, vsize = (SHARED_FIRST_RVA + index * stride, stride) if distinct_vas else (SHARED_FIRST_RVA, 0)
+        struct.pack_into(
+            "<8sIIIIIIHHI", data, table + 40 * index, b".shared", vsize, vaddr, 0xFFFFFFFF, SHARED_RAW_OFFSET,
+            0, 0, 0, 0, SCN_DATA,
+        )
+    struct.pack_into(
+        "<IIHHIIIIIII", data, export, 0, 0, 0, 0, export_rva + 0x70, 1, 1, 1,
+        export_rva + 0x40, export_rva + 0x50, export_rva + 0x60,
+    )
+    struct.pack_into("<I", data, export + 0x40, SHARED_EXPORT_TARGET)
+    struct.pack_into("<I", data, export + 0x50, export_rva + 0x80)
+    struct.pack_into("<H", data, export + 0x60, 0)
+    data[export + 0x70 : export + 0x7A] = b"probe.dll\0"
+    data[export + 0x80 : export + 0x86] = b"Probe\0"
+    data[-4:] = b"TAIL"
+    return bytes(data)
+
+
 def load_like_windows(built: BuiltPE, image_base: Optional[int] = None) -> bytes:
     """A memory image of ``built`` as the loader would map it (no relocation),
     without using pe_rebuilder."""

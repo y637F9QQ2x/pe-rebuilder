@@ -680,6 +680,28 @@ def test_module_map_dlls_must_be_regular_files(tmp_path, monkeypatch):
     assert modules == [] and "is larger than 256 bytes" in notes[0]
 
 
+def test_a_module_map_dll_whose_sections_share_their_data_is_read_once(tmp_path, monkeypatch):
+    """A crafted DLL named by a module map, with 1024 section headers mapping
+    the same 1 MiB of file data, cost a copy of the file per section."""
+    import tracemalloc
+
+    from _pe_factory import SHARED_EXPORT_TARGET, shared_raw_data_pe
+
+    (tmp_path / "shared.dll").write_bytes(shared_raw_data_pe(1 << 20, distinct_vas=True))
+    text = dump_module_map([ModuleSpec("shared.dll", 0x10000000, path="shared.dll")])
+    # The read buffer is sized by the cap; a small cap keeps it out of the measurement.
+    monkeypatch.setattr(adapter, "MAX_DLL_FILE_SIZE", 2 << 20)
+    tracemalloc.start()
+    try:
+        modules, notes = adapter.exports_from_module_map_text(text, str(tmp_path))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert notes == [] and [module.name for module in modules] == ["shared.dll"]
+    assert modules[0].exports == {0x10000000 + SHARED_EXPORT_TARGET: "Probe"}
+    assert peak < 8 << 20  # about 1 GiB before
+
+
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are POSIX")
 def test_a_fifo_in_a_module_map_does_not_block(tmp_path):
     fifo = tmp_path / "pipe.dll"

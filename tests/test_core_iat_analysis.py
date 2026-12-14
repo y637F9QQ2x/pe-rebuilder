@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import struct
+import time
 
 import pytest
 
 from _images import Image, add_delay_import, rip_disp
 from _scenario import make_process
-from pe_rebuilder.core.errors import ScanError
-from pe_rebuilder.core.iat_analysis import DELAY_IMPORT, AnalysisOptions, IATAnalysis, analyze_iat
+from pe_rebuilder.core.errors import Cancelled, ScanError
+from pe_rebuilder.core.iat_analysis import DELAY_IMPORT, DELAY_KEEP, AnalysisOptions, IATAnalysis, analyze_iat
 from pe_rebuilder.core.iat_scan import find_iat_runs
 from pe_rebuilder.core.overrides import ImportOverrides
 from pe_rebuilder.core.pe_parser import parse_pe_header
@@ -291,6 +292,76 @@ def test_unbound_delay_imports_and_import_mode():
     imported = _analyze(image.bytes(), exports, image.base, options=AnalysisOptions(delay_imports=DELAY_IMPORT))
     assert [entry.rva for entry in imported.entries] == slots and imported.patches == ()
     assert imported.delay[0].action == "imported"
+
+
+def _large_delay_image(count):
+    """A PE32 image with one delay-load descriptor of ``count`` ordinal
+    imports whose IAT slots are all bound to an address outside the image
+    (0x10), with no unload IAT and no thunks to reset them to."""
+    image = Image(pe32_plus=False, rdata=count * 4 + 0x1000, data=count * 4 + 0x1000)
+    rdata, data = image.rva[".rdata"], image.rva[".data"]
+    slots = add_delay_import(
+        image, descriptor=rdata, dll="BIG.dll", functions=[f"#{index % 0xFFFF + 1}" for index in range(count)],
+        iat=data, names_table=rdata + 0x100, strings=rdata + 0x80,
+    )
+    for slot in slots:
+        image.pointer(slot, 0x10)
+    return image, slots
+
+
+@pytest.mark.parametrize("mode", [DELAY_KEEP, DELAY_IMPORT])
+def test_a_large_bound_delay_descriptor_is_analysed_in_linear_time(mode):
+    from pe_rebuilder.core.directories import read_delay_directory
+
+    count = 0xFFFF  # the most one descriptor can hold (MAX_IMPORT_ENTRIES counts the terminator's check)
+    image, slots = _large_delay_image(count)
+    data = image.bytes()
+    header = parse_pe_header(data)
+    started = time.process_time()
+    analysis = analyze_iat(data, header, None, image.base, options=AnalysisOptions(delay_imports=mode))
+    # A coarse algorithmic bound in CPU time: the quadratic version needed about 5 minutes.
+    assert time.process_time() - started < 30
+    assert [entry.rva for entry in analysis.entries] == slots
+    (outcome,) = analysis.delay
+    assert (outcome.action, outcome.slots, outcome.bound) == ("imported", count, count)
+    if mode == DELAY_KEEP:
+        assert any("is imported normally" in note for note in analysis.notes)
+    over, _ = _large_delay_image(count + 1)
+    descriptors, problems = read_delay_directory(over.bytes(), parse_pe_header(over.bytes()), over.base)
+    assert descriptors == () and "more than 65536 delay-loaded functions" in problems[0]
+
+
+def test_delay_slot_lists_are_built_per_descriptor_not_per_slot(monkeypatch):
+    from pe_rebuilder.core.directories import DelayDescriptor
+
+    image, slots = _large_delay_image(512)
+    data = image.bytes()
+    builds = []
+    original = DelayDescriptor.slots
+
+    def counted(self):
+        builds.append(self.module)
+        return original.fget(self)
+
+    monkeypatch.setattr(DelayDescriptor, "slots", property(counted))
+    for mode in (DELAY_KEEP, DELAY_IMPORT):
+        builds.clear()
+        analysis = _analyze(data, None, image.base, options=AnalysisOptions(delay_imports=mode))
+        assert [entry.rva for entry in analysis.entries] == slots
+        assert len(builds) <= 8  # a few per descriptor; once per bound slot (512) before
+
+
+def test_delay_analysis_polls_cancellation():
+    image, _ = _large_delay_image(16)
+    data = image.bytes()
+    header = parse_pe_header(data)
+    for mode in (DELAY_IMPORT, DELAY_KEEP):
+        options = AnalysisOptions(delay_imports=mode)
+        with pytest.raises(Cancelled):
+            analyze_iat(data, header, None, image.base, options=options, is_cancelled=lambda: True)
+        assert analyze_iat(data, header, None, image.base, options=options, is_cancelled=lambda: False) == analyze_iat(
+            data, header, None, image.base, options=options
+        )
 
 
 def test_overrides():

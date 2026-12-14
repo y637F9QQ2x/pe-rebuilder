@@ -381,23 +381,47 @@ def _main_code_section(header: PEHeader) -> Optional[Section]:
     return max(code, key=lambda section: (section.virtual_extent, -section.vaddr))
 
 
-def _restore_lookup_values(image: bytearray, header: PEHeader, notes: list[str]) -> int:
+_CANCEL_POLL_INTERVAL = 256
+"""Descriptors or IAT entries handled between two polls of the cancel callback."""
+
+
+def _restore_lookup_values(
+    image: bytearray, header: PEHeader, notes: list[str], is_cancelled: Optional[CancelCallback] = None
+) -> int:
     """Dump mode: write the import directory's lookup values back into the IAT
-    (as on disk, before binding) and clear the binding time stamps."""
+    (as on disk, before binding) and clear the binding time stamps.
+
+    The image is copied once (to parse the directory); slots are read from it
+    in place, and a DLL whose descriptors have no lookup table is reported
+    once however many such descriptors name it."""
+
+    def poll(count: int) -> None:
+        if is_cancelled is not None and count % _CANCEL_POLL_INTERVAL == 0 and is_cancelled():
+            raise Cancelled("rebuild cancelled")
+
     directory = read_import_directory(bytes(image), header)
     size = header.pointer_size
     fmt = "<Q" if size == 8 else "<I"
     restored = 0
+    steps = 0
     for descriptor in directory.descriptors:
         for entry, value in zip(descriptor.entries, descriptor.thunks):
+            poll(steps)
+            steps += 1
             struct.pack_into(fmt, image, entry.rva, value)
             restored += 1
         if descriptor.timestamp or descriptor.forwarder_chain:
             struct.pack_into("<II", image, descriptor.rva + 4, 0, 0)
     flag = ORDINAL_FLAG64 if size == 8 else ORDINAL_FLAG32
+    reported: set[str] = set()
     for _rva, module, first_thunk in directory.without_lookup:
-        value = slot_value(bytes(image), first_thunk, size) or 0
+        poll(steps)
+        steps += 1
+        if module.lower() in reported:
+            continue
+        value = slot_value(image, first_thunk, size) or 0
         if value and not value & flag and value > min(MAX_THUNK_RVA, len(image)):
+            reported.add(module.lower())
             notes.append(
                 f"the import descriptor of {module} has no OriginalFirstThunk and its IAT holds resolved addresses, "
                 "which the loader would read as names; use Rebuild PE to rebuild the imports instead"
@@ -555,7 +579,7 @@ def rebuild_pe(
                 import_problem = "no IAT slots matched the given exports, so the import directory was left unchanged"
             notes.append(import_problem)
     else:
-        restored_values = _restore_lookup_values(image, header, notes)
+        restored_values = _restore_lookup_values(image, header, notes, is_cancelled)
         if restored_values and header.directory(DIR_BOUND_IMPORT).is_present:
             directories = _directories(header)
             directories[DIR_BOUND_IMPORT] = DataDirectory()

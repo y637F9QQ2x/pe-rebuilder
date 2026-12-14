@@ -184,6 +184,38 @@ def test_fuzz_exports_of_files():
         _check_module(_expect_ok_or_ours(parse_exports, mutate(rng, seed, hot=len(seed)), base=0x10000000))
 
 
+def test_fuzz_exports_of_files_whose_sections_share_raw_data():
+    """Many section headers mapping the same raw data: whatever the
+    mutations do to them, parsing raises only PERebuilderError and never
+    copies the file once per section (32 MiB here before the fix).  Every
+    tenth input is parsed under tracemalloc (tracing every one is slow)."""
+    import tracemalloc
+
+    from _pe_factory import shared_raw_data_pe
+
+    rng = random.Random(42)
+    size, sections = 0x40000, 128
+    seeds = [shared_raw_data_pe(size, distinct_vas=distinct, sections=sections) for distinct in (False, True)]
+    hot = parse_pe_header(seeds[0]).size_of_headers + 0x100  # the headers, section table and export directory
+    worst = parsed = traced = 0
+    for iteration in range(ITERATIONS):
+        data = mutate(rng, rng.choice(seeds), hot=hot)
+        if iteration % 10:
+            module = _expect_ok_or_ours(parse_exports, data, base=0x10000000)
+        else:
+            tracemalloc.start()
+            try:
+                module = _expect_ok_or_ours(parse_exports, data, base=0x10000000)
+                worst = max(worst, tracemalloc.get_traced_memory()[1])
+            finally:
+                tracemalloc.stop()
+            traced += 1
+        parsed += module is not None
+        _check_module(module)
+    assert traced == ITERATIONS // 10 and worst < 4 * 1024 * 1024
+    assert parsed > ITERATIONS // 2
+
+
 def test_fuzz_export_directory_parser():
     rng = random.Random(42)
     image = _export_image()

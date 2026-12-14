@@ -318,7 +318,7 @@ def read_delay_directory(
     return tuple(descriptors), tuple(problems)
 
 
-def slot_value(image: bytes, rva: int, pointer_size: int) -> Optional[int]:
+def slot_value(image: Buffer, rva: int, pointer_size: int) -> Optional[int]:
     """The pointer at ``rva`` of ``image``, or None when it does not fit."""
     if rva < 0 or rva + pointer_size > len(image):
         return None

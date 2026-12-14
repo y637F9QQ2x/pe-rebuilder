@@ -31,7 +31,7 @@ from .byte_reader import Buffer
 from .code_refs import find_delay_thunks, find_slot_references
 from .constants import DIR_IAT, SCN_MEM_EXECUTE, SCN_MEM_WRITE
 from .directories import DelayDescriptor, DirectoryImports, read_delay_directory, read_import_directory, slot_value
-from .errors import BuildError, ScanError
+from .errors import BuildError, Cancelled, ScanError
 from .exports import ExportIndex
 from .geometry import slot_section_finder
 from .iat_scan import IATScanResult, find_iat_runs
@@ -332,8 +332,15 @@ def _delay(
     fmt = "<Q" if size == 8 else "<I"
     plans = []
     missing_slots: list[int] = []
+
+    def poll() -> None:
+        if is_cancelled is not None and is_cancelled():
+            raise Cancelled("IAT analysis cancelled")
+
     for descriptor in descriptors:
-        values = [slot_value(blob, rva, size) or 0 for rva in descriptor.slots]
+        poll()
+        slots = descriptor.slots  # a new list per access: build it once per descriptor
+        values = [slot_value(blob, rva, size) or 0 for rva in slots]
         bound = [index for index, value in enumerate(values) if value and not image_base <= value < end]
         thunks: dict[int, int] = {}
         if mode == DELAY_KEEP and bound and descriptor.unload_iat_rva:
@@ -341,7 +348,7 @@ def _delay(
                 original = slot_value(blob, descriptor.unload_iat_rva + index * size, size) or 0
                 if image_base <= original < end:
                     thunks[index] = original
-        missing_slots += [descriptor.slots[index] for index in bound if index not in thunks]
+        missing_slots += [slots[index] for index in bound if index not in thunks]
         plans.append((descriptor, values, bound, thunks))
     found = (
         find_delay_thunks(blob, header, image_base, missing_slots, is_cancelled=is_cancelled)
@@ -353,6 +360,7 @@ def _delay(
     patches: list[tuple[int, bytes]] = []
     entries: list[IATEntry] = []
     for descriptor, values, bound, thunks in plans:
+        poll()
         slots = descriptor.slots
         if mode == DELAY_KEEP:
             for index in bound:

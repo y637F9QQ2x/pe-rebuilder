@@ -1,11 +1,35 @@
 from __future__ import annotations
 
+import tracemalloc
+
 import pytest
 
-from _pe_factory import SCN_CODE, SCN_DATA, SectionSpec, build_pe
+from _pe_factory import (
+    SCN_CODE,
+    SCN_DATA,
+    SHARED_EXPORT_TARGET,
+    SHARED_FIRST_RVA,
+    SHARED_RAW_OFFSET,
+    SectionSpec,
+    build_pe,
+    shared_raw_data_pe,
+)
 from pe_rebuilder.core.errors import ParseError
+from pe_rebuilder.core.exports import parse_exports
 from pe_rebuilder.core.pe_parser import parse_pe_header
 from pe_rebuilder.core.space import MAX_READ_SIZE, CallbackSpace, RegionSpace
+
+MIB = 1024 * 1024
+
+
+def _peak(function, *args, **kwargs):
+    """``(result, peak traced bytes)`` of one call."""
+    tracemalloc.start()
+    try:
+        result = function(*args, **kwargs)
+        return result, tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
 
 
 def test_region_reads_and_zero_tail():
@@ -76,6 +100,55 @@ def test_file_space_maps_sections():
     assert space.read(0, 2) == b"MZ"
     assert RegionSpace.for_file(built.data).read(data_rva, 3) == b"XYZ"
     assert RegionSpace.for_mapped(b"MZ\x00\x01").u16(2) == 0x0100
+
+
+@pytest.mark.parametrize("distinct_vas", [False, True], ids=["same-rva", "consecutive-rvas"])
+def test_sections_sharing_raw_data_do_not_copy_the_file_per_section(distinct_vas):
+    """1024 section headers that all map the same 1 MiB of file data once
+    needed a copy each (about 1 GiB); the regions now share the file."""
+    size = MIB
+    data = shared_raw_data_pe(size, distinct_vas=distinct_vas)
+    header = parse_pe_header(data)
+    assert len(header.sections) == 1024
+    space, peak = _peak(RegionSpace.for_file, data, header)
+    assert peak < 4 * MIB
+    stride = size if distinct_vas else 0
+    for index in (0, 1, 511, 1023):
+        rva = SHARED_FIRST_RVA + index * stride
+        assert space.read(rva, 16) == data[SHARED_RAW_OFFSET : SHARED_RAW_OFFSET + 16]
+        assert space.read(rva + 0x8000, 8) == data[SHARED_RAW_OFFSET + 0x8000 : SHARED_RAW_OFFSET + 0x8008]
+        assert space.read(rva + size - SHARED_RAW_OFFSET, 16) == bytes(16)  # past the raw data: zeros
+        assert space.cstring(rva + size - SHARED_RAW_OFFSET - 4, 16) == b"TAIL"  # ended by the zero tail
+    module, peak = _peak(parse_exports, data, base=0x10000000)
+    assert peak < 4 * MIB
+    assert module.exports == {0x10000000 + SHARED_EXPORT_TARGET: "Probe"} and module.dll_name == "probe.dll"
+
+
+def test_mutable_region_data_is_copied_once_and_not_held():
+    buffer = bytearray(b"ABCD\x00")
+    space = RegionSpace([(0x1000, 8, buffer)])
+    buffer[0:4] = b"WXYZ"
+    buffer += b"more"  # resizing works: the space keeps no view of the caller's buffer
+    assert space.read(0x1000, 4) == b"ABCD" and space.cstring(0x1000, 8) == b"ABCD"
+    writable = memoryview(bytearray(b"EFGH"))
+    from_view = RegionSpace([(0, 4, writable)])
+    writable[0:1] = b"X"
+    assert from_view.read(0, 4) == b"EFGH"
+    shared = RegionSpace([(0, 4, memoryview(b"IJKL")), (4, 4, memoryview(b"MNOPQR")[2:])])
+    assert shared.read(0, 4) + shared.read(4, 4) == b"IJKLOPQR"
+    assert isinstance(space.read(0x1000, 2), bytes) and isinstance(space.cstring(0x1000, 8), bytes)
+
+
+def test_region_cstring_longer_than_the_first_probe():
+    name = b"N" * 0x300
+    space = RegionSpace([(0x1000, 0x400, name + b"\x00rest")])
+    assert space.cstring(0x1000, 0x400) == name
+    assert space.cstring(0x1100, 0x400) == name[0x100:]
+    with pytest.raises(ParseError, match="oversized"):
+        space.cstring(0x1000, 0x2FF)  # the terminator lies past max_length
+    tail = RegionSpace([(0, 0x1000, name)])
+    assert tail.cstring(0, 0x400) == name  # the zero-filled tail terminates it
+    assert tail.cstring(0x2F0, 0x400) == name[0x2F0:]
 
 
 def test_callback_space_pages_and_cache():

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import struct
+import time
 from dataclasses import replace
 
 import pytest
 
 from _images import Image, add_delay_import, rip_disp
-from _pe_factory import SCN_CODE, SectionSpec
+from _pe_factory import SCN_BSS, SCN_CODE, SectionSpec, align
 from _scenario import make_process
+from pe_rebuilder.core import rebuild
 from pe_rebuilder.core.checksum import pe_checksum
 from pe_rebuilder.core.constants import (
     DIR_BASERELOC,
@@ -18,7 +20,7 @@ from pe_rebuilder.core.constants import (
     DLLCHAR_DYNAMIC_BASE,
     FILE_RELOCS_STRIPPED,
 )
-from pe_rebuilder.core.errors import BuildError
+from pe_rebuilder.core.errors import BuildError, Cancelled
 from pe_rebuilder.core.fixups import COOKIE_DEFAULT_64
 from pe_rebuilder.core.import_builder import parse_imports
 from pe_rebuilder.core.layout import map_pe
@@ -200,6 +202,87 @@ def test_dump_mode_warns_about_descriptors_without_lookup_tables():
     struct.pack_into("<I", image, directory, 0)  # OriginalFirstThunk = 0
     result = rebuild_pe(bytes(image), None, process.main_base, options=RebuildOptions(rebuild_imports=False))
     assert any("has no OriginalFirstThunk" in note and "use Rebuild PE" in note for note in result.warnings)
+
+
+RESOLVED = 0x7FFA00001000
+NO_LOOKUP = "has no OriginalFirstThunk"
+
+
+def _descriptors_without_lookup(count, dlls, *, bss=0):
+    """An image whose import directory holds ``count`` descriptors without an
+    OriginalFirstThunk, naming ``dlls`` in turn and sharing one FirstThunk
+    slot that holds a resolved address; ``bss`` adds a section of that many
+    zero-filled bytes (no file data) to make the image large."""
+    extra = [SectionSpec(".bss", b"", bss, SCN_BSS)] if bss else None
+    table = (count + 1) * 20
+    image = Image(rdata=align(table + 0x100, 0x200), extra=extra)
+    rdata, data = image.rva[".rdata"], image.rva[".data"]
+    names, position = [], rdata + table
+    for dll in dlls:
+        image.write(position, dll.encode() + b"\x00")
+        names.append(position)
+        position += len(dll) + 1
+    for index in range(count):
+        image.write(rdata + 20 * index, struct.pack("<IIIII", 0, 0, 0, names[index % len(dlls)], data))
+    image.pointer(data, RESOLVED)
+    image.directory(1, rdata, table)
+    return image
+
+
+class _CountingImage(bytearray):
+    """A bytearray that counts how often it is copied with ``bytes()``."""
+
+    copies = 0
+
+    def __bytes__(self) -> bytes:
+        self.copies += 1
+        return memoryview(self).tobytes()
+
+
+def test_dump_mode_reads_the_iat_in_place_and_reports_each_dll_once():
+    image = _descriptors_without_lookup(4096, ("a.dll", "B.dll", "A.DLL"))
+    header = parse_pe_header(image.bytes())
+    counted = _CountingImage(image.bytes())
+    notes = []
+    assert rebuild._restore_lookup_values(counted, header, notes) == 0
+    assert counted.copies == 1  # the directory is parsed from one copy; slots are not read from a copy each
+    assert notes == [
+        f"the import descriptor of {dll} has no OriginalFirstThunk and its IAT holds resolved addresses, "
+        "which the loader would read as names; use Rebuild PE to rebuild the imports instead"
+        for dll in ("a.dll", "B.dll")
+    ]
+    image.pointer(image.rva[".data"], image.rva[".rdata"])  # an RVA in the image: a hint/name entry, as on disk
+    quiet = []
+    assert rebuild._restore_lookup_values(bytearray(image.bytes()), header, quiet) == 0 and quiet == []
+    image.pointer(image.rva[".data"], RESOLVED)
+    result = rebuild_pe(
+        image.bytes(), None, image.base, options=RebuildOptions(rebuild_imports=False), is_cancelled=lambda: False
+    )
+    assert sum(NO_LOOKUP in note for note in result.warnings) == 2  # one per DLL, not one per descriptor (4096)
+    assert result.lookup_values_restored == 0
+
+
+def test_dump_mode_with_many_descriptors_in_a_large_image_is_fast_and_cancellable(monkeypatch):
+    image = _descriptors_without_lookup(4096, ("a.dll",), bss=16 << 20)
+    data = image.bytes()
+    assert len(data) > 16 << 20
+    options = RebuildOptions(rebuild_imports=False)
+    started = time.process_time()
+    result = rebuild_pe(data, None, image.base, options=options)
+    # A coarse algorithmic bound in CPU time: one image copy per descriptor took about 35 s.
+    assert time.process_time() - started < 30
+    assert sum(NO_LOOKUP in note for note in result.warnings) == 1
+    reads = []
+    original = rebuild.slot_value
+
+    def spy(*args):
+        reads.append(args[1])
+        return original(*args)
+
+    monkeypatch.setattr(rebuild, "slot_value", spy)
+    with pytest.raises(Cancelled):
+        rebuild_pe(data, None, image.base, options=options, is_cancelled=lambda: True)
+    assert reads == []  # the descriptor loop stops at once instead of finishing first
 
 
 def test_entry_point_in_a_stub_section_is_reported():

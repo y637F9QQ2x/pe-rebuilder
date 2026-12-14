@@ -25,7 +25,23 @@ __all__ = ["MAX_READ_SIZE", "AddressSpace", "CallbackSpace", "RegionSpace", "Rea
 MAX_READ_SIZE = 0x4000000
 """Largest single read served (64 MiB); larger requests are malformed input."""
 
+_CSTRING_PROBE = 0x100
+"""Bytes copied first when looking for a string's terminator (most names are
+shorter); only a longer string copies up to its ``max_length``."""
+
 ReadFunction = Callable[[int, int], Optional[bytes]]
+
+
+def _byte_view(data: Buffer, size: int) -> memoryview:
+    """``data[:size]`` as a read-only byte view.
+
+    Immutable input (bytes, or a read-only view) is shared, so any number of
+    regions over one file cost no copies; a mutable buffer is copied once, so
+    that later changes to it are not seen."""
+    view = memoryview(data).cast("B")
+    if view.readonly:
+        return view[:size]
+    return memoryview(bytes(view[:size]))
 
 
 def _check_request(rva: object, size: object) -> None:
@@ -70,17 +86,21 @@ class RegionSpace(AddressSpace):
     zeros, like the zero-filled tail of a section.  Overlapping regions are
     clipped so that the one with the lower start (or, for equal starts, the one
     given first) wins.
+
+    Region data is held as read-only views: regions cut from one immutable
+    buffer share it instead of copying it, so a file whose sections all map
+    the same raw data costs the size of the file, not of every section.
     """
 
     def __init__(self, regions: Iterable[tuple[int, int, Buffer]]) -> None:
-        items: list[tuple[int, int, bytes]] = []
+        items: list[tuple[int, int, memoryview]] = []
         for start, size, data in regions:
             if not isinstance(start, int) or not isinstance(size, int) or start < 0 or size < 0:
                 raise ParseError("region start and size must be non-negative integers")
             if size:
-                items.append((start, size, bytes(data[:size])))
+                items.append((start, size, _byte_view(data, size)))
         items.sort(key=lambda item: item[0])
-        regions_out: list[tuple[int, int, bytes]] = []
+        regions_out: list[tuple[int, int, memoryview]] = []
         previous_end = 0
         for start, size, data in items:
             end = start + size
@@ -104,7 +124,8 @@ class RegionSpace(AddressSpace):
         """A file mapped section by section the way the loader maps it."""
         if header is None:
             header = parse_pe_header(data)
-        blob = bytes(data)
+        # One immutable copy at most (none for bytes); every region is a view of it.
+        blob = memoryview(bytes(data))
         regions: list[tuple[int, int, Buffer]] = []
         alignment = header.section_alignment if header.section_alignment > 0 else PAGE_SIZE
         for section in header.sections:
@@ -128,7 +149,7 @@ class RegionSpace(AddressSpace):
         """``(rva, virtual_size)`` of every region, sorted."""
         return [(start, size) for start, size, _ in self._regions]
 
-    def _region(self, rva: int) -> tuple[int, int, bytes]:
+    def _region(self, rva: int) -> tuple[int, int, memoryview]:
         index = bisect.bisect_right(self._starts, rva) - 1
         if index < 0:
             raise ParseError(f"RVA {rva:#x} is not mapped")
@@ -145,7 +166,7 @@ class RegionSpace(AddressSpace):
         if rva + size > start + region_size:
             raise ParseError(f"read of {size:#x} bytes at RVA {rva:#x} runs past the end of its region")
         relative = rva - start
-        chunk = data[relative : relative + size]
+        chunk = bytes(data[relative : relative + size])  # at most MAX_READ_SIZE bytes
         if len(chunk) < size:
             chunk += bytes(size - len(chunk))
         return chunk
@@ -160,11 +181,17 @@ class RegionSpace(AddressSpace):
         if relative >= len(data):
             return b""
         end = min(len(data), relative + window)
-        terminator = data.find(b"\x00", relative, end)
+        # A view has no find(): copy a short probe first, then (for a longer
+        # string) the whole window, which is at most max_length + 1 bytes.
+        segment = bytes(data[relative : min(end, relative + _CSTRING_PROBE)])
+        terminator = segment.find(b"\x00")
+        if terminator < 0 and relative + len(segment) < end:
+            segment = bytes(data[relative:end])
+            terminator = segment.find(b"\x00")
         if terminator >= 0:
-            return data[relative:terminator]
+            return segment[:terminator]
         if relative + window > len(data):
-            return data[relative:]  # the zero-filled tail terminates the string
+            return segment  # the zero-filled tail terminates the string
         raise ParseError(f"unterminated or oversized string at RVA {rva:#x}")
 
 
