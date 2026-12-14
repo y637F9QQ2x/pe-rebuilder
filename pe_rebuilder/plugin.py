@@ -324,6 +324,7 @@ def _ui_enabled() -> bool:
 def _message(bv: Any, title: str, text: str, *, error: bool = False) -> None:
     """Log ``text`` and, in the UI, also show it in a message box."""
     logger = adapter.get_logger(bv)
+    text = adapter.bn_text(text)
     if error:
         logger.log_error(text)
     else:
@@ -339,6 +340,32 @@ def _on_main_thread(func: Callable[[], None]) -> None:
         runner(func)
     else:
         func()
+
+
+def _with_progress(title: str, func: Callable[[Optional[Callable[[], bool]]], Any]) -> Any:
+    """``func(is_cancelled)`` for work a command callback cannot avoid: in the
+    user interface it runs in the background behind a cancellable progress
+    dialog, so that the main thread stays responsive."""
+    runner = getattr(bn, "run_progress_dialog", None)
+    if not _ui_enabled() or not callable(runner):
+        return func(None)
+    results: list[Any] = []
+    errors: list[BaseException] = []
+
+    def task(progress: Callable[[int, int], bool]) -> None:
+        try:
+            results.append(func(lambda: not progress(0, 0)))
+        except BaseException as exc:  # re-raised on the calling thread
+            errors.append(exc)
+
+    finished = runner(title, True, task)
+    if errors:
+        if isinstance(errors[0], Cancelled):
+            raise _Cancelled()
+        raise errors[0]
+    if not finished or not results:
+        raise _Cancelled()
+    return results[0]
 
 
 def _confirm(title: str, text: str) -> bool:
@@ -800,6 +827,29 @@ def _ask_entry_point(bv: Any, source: adapter.ImageSource, title: str) -> tuple[
     return value - base, _EP_CHOSEN
 
 
+def _module_labels(modules: list[adapter.LoadedModule]) -> list[str]:
+    """Choice labels for ``modules``: Binary Ninja encodes choices as Latin-1,
+    so other characters are shown escaped."""
+    return [
+        f"{module.name} at {module.base:#x}".encode("latin-1", "backslashreplace").decode("latin-1")
+        for module in modules
+    ]
+
+
+def _module_or_own(bv: Any, module: adapter.LoadedModule) -> adapter.ImageSource:
+    """The source of a module picked from the debugger's list: the view's own
+    module (with its overrides, file and remembered entry point) when it is
+    that one, else the module in the process."""
+    own = None
+    try:
+        own = adapter.image_source(bv)
+    except PERebuilderError:
+        pass
+    if own is not None and own.live and own.load_base == module.base:
+        return own
+    return adapter.module_source(bv, module)
+
+
 @_command("Rebuild Module")
 def rebuild_module_command(bv: Any) -> None:
     controller = adapter.debugger_controller(bv)
@@ -808,11 +858,11 @@ def rebuild_module_command(bv: Any) -> None:
     modules = adapter.debugger_modules(controller)
     if not modules:
         raise adapter.AdapterError("the debugger reports no modules")
-    choices = [f"{module.name} at {module.base:#x}" for module in modules]
+    choices = _module_labels(modules)
     index = bn.get_choice_input("Module of the debugged process to rebuild", f"{TITLE}: Rebuild Module", choices)
     if index is None or not isinstance(index, int) or not 0 <= index < len(modules):
         raise _Cancelled()
-    source = adapter.module_source(bv, modules[index])
+    source = _module_or_own(bv, modules[index])
     oep, origin = _ask_entry_point(bv, source, "Rebuild Module")
     _start_rebuild(bv, "Rebuild Module", source, oep=oep, oep_source=origin, rebuild_imports=True)
 
@@ -830,8 +880,11 @@ def _address_target(bv: Any, title: str) -> adapter.ImageSource:
         raise _Cancelled()
     if live:
         return adapter.address_source(bv, value)
-    detected = adapter.address_source(bv, value)  # checks that there is an image
-    candidates = adapter.load_base_choices(bv, value)
+    # Checks that there is an image; the base it gives is settled again in the background.
+    detected = adapter.address_source(bv, value, infer_base=False)
+    candidates = _with_progress(
+        f"{TITLE}: {title}", lambda cancelled: adapter.load_base_choices(bv, value, is_cancelled=cancelled)
+    )
     labels = [f"{base:#x} ({description})" for base, description in candidates] + ["Another address..."]
     index = bn.get_choice_input(
         f"Address the image at {value:#x} was loaded at in its process (its ImageBase in the rebuilt file, and "
@@ -843,7 +896,8 @@ def _address_target(bv: Any, title: str) -> adapter.ImageSource:
         raise _Cancelled()
     if index < len(candidates):
         base = candidates[index][0]
-        return detected if base == detected.load_base else adapter.address_source(bv, value, load_base=base)
+        # The first candidate is the base the pending source settles on.
+        return detected if index == 0 else adapter.address_source(bv, value, load_base=base)
     base = bn.get_address_input(f"Load base of the image at {value:#x}", f"{TITLE}: {title}")
     if base is None:
         raise _Cancelled()
@@ -936,21 +990,11 @@ def scan_module_command(bv: Any) -> None:
     modules = adapter.debugger_modules(controller)
     if not modules:
         raise adapter.AdapterError("the debugger reports no modules")
-    choices = [f"{module.name} at {module.base:#x}" for module in modules]
+    choices = _module_labels(modules)
     index = bn.get_choice_input("Module of the debugged process to scan", f"{TITLE}: Scan Module IAT", choices)
     if index is None or not isinstance(index, int) or not 0 <= index < len(modules):
         raise _Cancelled()
-    module = modules[index]
-    own = None
-    try:
-        own = adapter.image_source(bv)
-    except PERebuilderError:
-        pass
-    if own is not None and own.live and own.load_base == module.base:
-        source = own  # the view's own module, with its overrides and file
-    else:
-        source = adapter.module_source(bv, module)
-    _start_scan(bv, "Scan Module IAT", None, source)
+    _start_scan(bv, "Scan Module IAT", None, _module_or_own(bv, modules[index]))
 
 
 @_command("Scan IAT at Address")
@@ -1073,7 +1117,7 @@ def load_map_command(bv: Any) -> None:
     limit = MAX_MODULE_MAP_SIZE
 
     def work(task: _Task) -> None:
-        # Reading and checking a map of up to 16 MiB is too slow for the command callback.
+        # Reading and checking a map of up to 64 MiB is too slow for the command callback.
         task.step("reading the module map")
         data = _read_document(path, limit)
         if len(data) > limit:
@@ -1082,7 +1126,10 @@ def load_map_command(bv: Any) -> None:
             text = data.decode("utf-8-sig")
         except UnicodeDecodeError as exc:
             raise adapter.AdapterError(f"{path} is not UTF-8 text: {exc.reason}") from None
-        count, missing, overlaps = adapter.module_map_report(text, path)
+        unchecked: list[str] = []
+        count, missing, overlaps = adapter.module_map_report(
+            text, path, is_cancelled=task.is_cancelled, unchecked=unchecked
+        )
         absolute = os.path.abspath(path)
         adapter.store_text(bv, adapter.MODULE_MAP_KEY, text)
         adapter.save_state(bv, module_map=absolute)
@@ -1093,6 +1140,9 @@ def load_map_command(bv: Any) -> None:
         if missing:
             listed = ", ".join(missing[:5]) + (f" and {len(missing) - 5} more" if len(missing) > 5 else "")
             message += f" DLL files it names are read on every run; {len(missing)} are missing now: {listed}."
+        if unchecked:
+            listed = ", ".join(unchecked[:5]) + (f" and {len(unchecked) - 5} more" if len(unchecked) > 5 else "")
+            message += f" {len(unchecked)} network or device path(s) were not checked: {listed}."
         if overlaps:
             message += f" Modules overlap: {'; '.join(overlaps[:3])}."
         if live:

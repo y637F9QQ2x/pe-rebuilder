@@ -121,7 +121,12 @@ def next_section_rva(header: PEHeader, sections: Optional[Sequence[Section]] = N
     if not is_power_of_two(alignment):
         raise LayoutError(f"SectionAlignment {alignment!r} is not a power of two")
     items = header.sections if sections is None else sections
-    end = align_up(max(header.size_of_headers, 1), alignment)
+    headers = header.size_of_headers
+    if items:
+        # The headers end where the first section starts: an in-memory
+        # SizeOfHeaders past that is damaged and no longer used by anything.
+        headers = min(headers, min(section.vaddr for section in items))
+    end = align_up(max(headers, 1), alignment)
     for section in items:
         end = max(end, virtual_end(section, alignment))
     return end

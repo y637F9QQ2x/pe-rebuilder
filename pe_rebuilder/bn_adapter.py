@@ -33,7 +33,14 @@ from .core.fixups import infer_load_base
 from .core.exports import ExportIndex, ModuleExports, build_export_index, module_key, parse_exports, parse_exports_from_memory
 from .core.iat_analysis import IATAnalysis, analyze_iat
 from .core.models import IATEntry, parse_ordinal_name
-from .core.module_map import MAX_ALIASES, MAX_MODULE_MAP_SIZE, ModuleSpec, dump_module_map, parse_module_map
+from .core.module_map import (
+    MAX_ALIASES,
+    MAX_MODULE_MAP_SIZE,
+    ModuleSpec,
+    dump_module_map,
+    module_spec_problem,
+    parse_module_map,
+)
 from .core.overlay import find_overlay
 from .core.overrides import ImportOverrides, parse_import_overrides
 from .core.pe_parser import PEHeader, effective_raw_offset, parse_pe_header
@@ -219,6 +226,48 @@ class _ModuleLogger:
         self._emit("log_error", message)
 
 
+def bn_text(text: object) -> str:
+    """``text`` made safe for Binary Ninja's string APIs, which encode strictly
+    as UTF-8: a byte that names decode with ``surrogateescape`` becomes
+    ``\\xNN`` and any other lone surrogate U+FFFD."""
+    value = str(text)
+    try:
+        value.encode("utf-8")
+        return value
+    except UnicodeEncodeError:
+        pass
+    out = []
+    for char in value:
+        code = ord(char)
+        if 0xDC80 <= code <= 0xDCFF:
+            out.append(f"\\x{code - 0xDC00:02x}")
+        elif 0xD800 <= code <= 0xDFFF:
+            out.append("\ufffd")
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+class _SafeLogger:
+    """Passes every message through :func:`bn_text`, so that a name with a
+    non-UTF-8 byte never makes logging raise."""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+
+    def log_debug(self, message: str) -> None:
+        self.inner.log_debug(bn_text(message))
+
+    def log_info(self, message: str) -> None:
+        self.inner.log_info(bn_text(message))
+
+    def log_warn(self, message: str) -> None:
+        self.inner.log_warn(bn_text(message))
+
+    def log_error(self, message: str) -> None:
+        self.inner.log_error(bn_text(message))
+
+
 def _session_id(bv: Any) -> int:
     try:
         value = bv.file.session_id
@@ -240,8 +289,9 @@ def get_logger(bv: Any = None) -> Any:
             logger: Any = Logger(session, LOGGER_NAME)
         except Exception:
             logger = _ModuleLogger()
-        _LOGGERS[session] = logger
-        return logger
+        safe = _SafeLogger(logger)
+        _LOGGERS[session] = safe
+        return safe
 
 
 def session_lock(bv: Any) -> threading.Lock:
@@ -662,7 +712,9 @@ def _settle_load_base(
     return replace(source, load_base=load, base_origin=origin, notes=source.notes + notes)
 
 
-def load_base_choices(bv: Any, address: int) -> list[tuple[int, str]]:
+def load_base_choices(
+    bv: Any, address: int, *, is_cancelled: Optional[CancelCallback] = None
+) -> list[tuple[int, str]]:
     """``(base, description)`` candidates for the load base of the PE image at
     ``address`` of this view: where its relocated pointers point (first, when
     that differs) and the ImageBase in its headers."""
@@ -670,7 +722,7 @@ def load_base_choices(bv: Any, address: int) -> list[tuple[int, str]]:
     if header is None:
         return []
     choices = []
-    inferred = _inferred_base(bv, address, header)
+    inferred = _inferred_base(bv, address, header, is_cancelled=is_cancelled)
     if inferred is not None and inferred != header.image_base:
         choices.append((inferred, "where its relocated pointers point"))
     choices.append((header.image_base, "the ImageBase in its headers"))
@@ -814,13 +866,17 @@ def module_source(bv: Any, module: LoadedModule) -> ImageSource:
     )
 
 
-def address_source(bv: Any, address: int, *, load_base: Optional[int] = None) -> ImageSource:
+def address_source(
+    bv: Any, address: int, *, load_base: Optional[int] = None, infer_base: bool = True
+) -> ImageSource:
     """A PE image at ``address``: in the debugged process when the debugger is
     connected (for example one a loader mapped by hand; it was loaded at
     ``address``), else in the view.  In a view the load base is ``load_base``
     when given, else the ImageBase in its headers - or, when its relocated
     pointers show that it was relocated elsewhere without updating them, the
-    address they point to (with a note)."""
+    address they point to (with a note).  With ``infer_base=False`` (for
+    command callbacks) that check is left to :func:`rebuild_view` and
+    :func:`scan_view` (``base_origin`` :data:`BASE_PENDING`)."""
     if not isinstance(address, int) or not 0 <= address < 1 << 64:
         raise AdapterError(f"{address!r} is not an address")
     if load_base is not None and (not isinstance(load_base, int) or not 0 <= load_base < 1 << 64):
@@ -834,6 +890,12 @@ def address_source(bv: Any, address: int, *, load_base: Optional[int] = None) ->
         source = ImageSource(
             bv, address, load_base, view_base=address, name=f"image_{address:x}", kind="address",
             base_origin="given when the command was run",
+        )
+    elif not infer_base:
+        header = _header_at(bv, address)
+        load, origin = (address, _NOT_A_PE_ORIGIN) if header is None else (header.image_base, BASE_PENDING)
+        source = ImageSource(
+            bv, address, load, view_base=address, name=f"image_{address:x}", kind="address", base_origin=origin
         )
     else:
         load, origin, notes = _offline_load_base(bv, address)
@@ -923,7 +985,8 @@ def source_containing(bv: Any, address: int, *, infer_base: bool = True) -> tupl
     and whose SizeOfImage covers it.  Outside the view's own module the
     addresses of the view are process addresses (with the debugger) or
     addresses of the view.  ``infer_base`` is passed to :func:`image_source`
-    for the view's own module."""
+    for the view's own module and to :func:`address_source` for an image
+    found below the address."""
     if not isinstance(address, int) or not 0 <= address < 1 << 64:
         raise AdapterError(f"{address!r} is not an address")
     own: Optional[ImageSource] = None
@@ -955,13 +1018,25 @@ def source_containing(bv: Any, address: int, *, infer_base: bool = True) -> tupl
         if header is None:
             continue
         if address < start + header.size_of_image and not (own is not None and own.read_address == start):
-            return address_source(bv, start), address - start
+            return address_source(bv, start, infer_base=infer_base), address - start
         break
     where = "a module of the debugged process" if controller is not None else "a module"
     raise AdapterError(
         f"{outside}, and not inside {where} or a PE image whose headers are less than {MAX_IMAGE_SEARCH:#x} bytes "
         "below it"
     )
+
+
+def _same_view(view: Any, bv: Any) -> bool:
+    """True when ``view`` is ``bv``: Binary Ninja hands out a new wrapper of a
+    view's handle (``file.raw``, ``parent_view``) unless the view is cached, and
+    ``BinaryView.__eq__`` compares the handles."""
+    if view is bv:
+        return True
+    try:
+        return bool(view == bv)
+    except Exception:
+        return False
 
 
 def _disk_view(bv: Any) -> Optional[Any]:
@@ -976,7 +1051,7 @@ def _disk_view(bv: Any) -> Optional[Any]:
     except Exception:
         pass
     for view in candidates:
-        if view is None or view is bv:
+        if view is None or _same_view(view, bv):
             continue
         head, _ = read_memory(view, 0, 0x10000)
         try:
@@ -1263,16 +1338,42 @@ def exports_from_module_map(
     return exports_from_module_map_text(text, os.path.dirname(os.path.abspath(path)), is_cancelled=is_cancelled)
 
 
-def module_map_report(text: str, path: str) -> tuple[int, list[str], list[str]]:
+_LOCAL_LONG_PATH = re.compile(r"^[\\/]{2}[?.][\\/][A-Za-z]:(?:[\\/]|$)")
+
+
+def _network_path(path: str) -> bool:
+    """A UNC or device path (two leading slashes or backslashes), whose check
+    can block. A long-form local path such as ``\\\\?\\C:\\...`` is not one."""
+    if len(path) < 2 or path[0] not in "\\/" or path[1] not in "\\/":
+        return False
+    return _LOCAL_LONG_PATH.match(path) is None
+
+
+def module_map_report(
+    text: str,
+    path: str,
+    *,
+    is_cancelled: Optional[CancelCallback] = None,
+    unchecked: Optional[list[str]] = None,
+) -> tuple[int, list[str], list[str]]:
     """``(module count, missing DLL files, problems)`` of a module map: DLL
-    paths that do not exist and modules whose address ranges overlap."""
+    paths that do not exist and modules whose address ranges overlap. Network
+    and device paths are not checked, as that can block for a long time; they
+    are appended to ``unchecked`` when it is given."""
     specs = parse_module_map(text)
     base_dir = os.path.dirname(os.path.abspath(path))
-    missing = [
-        _spec_path(spec, base_dir)
-        for spec in specs
-        if spec.exports is None and not os.path.isfile(_spec_path(spec, base_dir))
-    ]
+    missing = []
+    for spec in specs:
+        if is_cancelled is not None and is_cancelled():
+            raise Cancelled("checking the module map was cancelled")
+        if spec.exports is not None:
+            continue
+        file_path = _spec_path(spec, base_dir)
+        if _network_path(file_path):
+            if unchecked is not None:
+                unchecked.append(file_path)
+        elif not os.path.isfile(file_path):
+            missing.append(file_path)
     problems = []
     sized = sorted((spec.base, spec.base + spec.size, spec.name) for spec in specs if spec.size)
     for (start, end, name), (other_start, _other_end, other) in zip(sized, sized[1:]):
@@ -1346,9 +1447,22 @@ def module_map_from_debugger(
             for module in modules
             if module.path
         ]
+    kept = []
+    for spec in specs:
+        problem = module_spec_problem(spec)
+        if problem is None:
+            kept.append(spec)
+        else:
+            sink.append(f"{spec.name[:80]!r} was left out of the module map: {problem}")
+    specs = kept
     if not specs:
         raise AdapterError("the debugger reports no modules with a path or readable exports")
-    return dump_module_map(specs)
+    try:
+        return dump_module_map(specs)
+    except ParseError as exc:
+        if embed_exports and "larger than" in str(exc):
+            raise ParseError(f"{exc}; turn off the setting Embed Exports in Module Maps to save paths only") from None
+        raise
 
 
 def _local_api_sets() -> Optional[dict[str, str]]:
@@ -1941,14 +2055,16 @@ def annotate_slots(bv: Any, source: ImageSource, entries: Sequence[IATEntry]) ->
     with _undo_step(target):
         for entry in entries:
             address = base + entry.rva
-            name = _symbol_name(entry)
+            name = bn_text(_symbol_name(entry))
             previous = _get(target, "get_symbol_at", address)
             if previous is not None and getattr(previous, "short_name", name) != name:
                 replaced += 1
             target.define_user_symbol(
-                binaryninja.Symbol(symbol_type, address, name, full_name=f"{entry.module}!{entry.name}", raw_name=name)
+                binaryninja.Symbol(
+                    symbol_type, address, name, full_name=bn_text(f"{entry.module}!{entry.name}"), raw_name=name
+                )
             )
-            line = f"IAT: {entry.module}!{entry.name}"
+            line = bn_text(f"IAT: {entry.module}!{entry.name}")
             existing = _get(target, "get_comment_at", address)
             existing = existing if isinstance(existing, str) else ""
             if line not in existing.splitlines():

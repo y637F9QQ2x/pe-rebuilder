@@ -164,6 +164,6 @@ def dump_import_overrides(
             "unresolved": {f"{rva:#x}": f"{value:#x}" for rva, value in sorted(unresolved)},
         }
     )
-    text = json.dumps(document, indent=2, ensure_ascii=False)
+    text = json.dumps(document, indent=2, ensure_ascii=True)
     parse_import_overrides(text)  # never emit what cannot be read back
     return text + "\n"

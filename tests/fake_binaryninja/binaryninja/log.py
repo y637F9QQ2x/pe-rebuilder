@@ -9,6 +9,7 @@ messages: list[tuple[str, str, str]] = []
 
 
 def _record(level: str, text: Any, logger: str = "") -> None:
+    str(text).encode("utf-8")  # the real log functions pass the text to the core as strict UTF-8
     messages.append((level, logger, str(text)))
 
 

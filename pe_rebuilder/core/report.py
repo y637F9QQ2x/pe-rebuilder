@@ -46,6 +46,19 @@ LinkFunction = Callable[[int], str]
 ScanInput = Union[IATScanResult, IATAnalysis]
 
 
+MAX_NAME_SHOWN = 256
+"""Characters of one name (import, DLL, export) shown in a report row; the rest
+is cut so that crafted names of thousands of characters cannot inflate a
+report of thousands of rows."""
+
+
+def _name(text: object) -> str:
+    value = str(text)
+    if len(value) <= MAX_NAME_SHOWN:
+        return value
+    return f"{value[:MAX_NAME_SHOWN]}... ({len(value) - MAX_NAME_SHOWN} more characters)"
+
+
 def escape_markdown(text: object) -> str:
     """Escape Markdown syntax and replace control characters in ``text``."""
     out = []
@@ -242,7 +255,7 @@ def render_scan_markdown(
             # What is imported from the run's slots (after the import directory,
             # delay-load handling and overrides), not the raw scan's guesses.
             inside = by_rva.inside(run.start_rva, run.end_rva)
-            modules = ", ".join(escape_markdown(module) for module in _modules_in_order(inside))
+            modules = ", ".join(escape_markdown(_name(module)) for module in _modules_in_order(inside))
             lines.append(
                 f"| {index} | {addresses.cells(run.start_rva)} | {addresses.cells(run.end_rva)} | "
                 f"{len(inside)} | {modules} |"
@@ -263,7 +276,7 @@ def render_scan_markdown(
         ]
         for entry in entries[:MAX_REPORT_ROWS]:
             lines.append(
-                f"| {addresses.cells(entry.rva)} | {escape_markdown(entry.module)} | {escape_markdown(entry.name)} | "
+                f"| {addresses.cells(entry.rva)} | {escape_markdown(_name(entry.module))} | {escape_markdown(_name(entry.name))} | "
                 f"{escape_markdown(SOURCE_LABELS.get(entry.source, entry.source))} |"
             )
         if len(entries) > MAX_REPORT_ROWS:
@@ -293,8 +306,8 @@ def render_scan_markdown(
         ]
         for item in analysis.disagreements[:MAX_REPORT_ROWS]:
             lines.append(
-                f"| {addresses.cells(item.rva)} | {escape_markdown(item.directory)} | "
-                f"{escape_markdown(item.scan)} ({item.value:#x}) |"
+                f"| {addresses.cells(item.rva)} | {escape_markdown(_name(item.directory))} | "
+                f"{escape_markdown(_name(item.scan))} ({item.value:#x}) |"
             )
         lines.append("")
     if analysis.delay:
@@ -307,7 +320,7 @@ def render_scan_markdown(
         ]
         for item in analysis.delay:
             lines.append(
-                f"| {escape_markdown(item.module)} | {addresses.cells(item.iat_rva)} | {item.slots} | {item.bound} | "
+                f"| {escape_markdown(_name(item.module))} | {addresses.cells(item.iat_rva)} | {item.slots} | {item.bound} | "
                 f"{escape_markdown(item.action)}: {escape_markdown(item.detail)} |"
             )
         lines.append("")
@@ -315,7 +328,7 @@ def render_scan_markdown(
         lines += ["## Rejected candidates", "", f"| {name} | Candidate | Value | Reason |", f"|{rule}|---|---|---|"]
         for slot in analysis.rejected[:MAX_REPORT_ROWS]:
             lines.append(
-                f"| {addresses.cells(slot.rva)} | {escape_markdown(slot.display_name)} | {slot.value:#x} | "
+                f"| {addresses.cells(slot.rva)} | {escape_markdown(_name(slot.display_name))} | {slot.value:#x} | "
                 f"{escape_markdown(slot.reason)} |"
             )
         lines.append("")
@@ -349,7 +362,7 @@ def render_scan_text(scan: ScanInput, *, title: str = "IAT scan", view_base: Opt
     entries = analysis.entries
     for entry in entries[:MAX_REPORT_ROWS]:
         lines.append(
-            f"  {addresses.plain(entry.rva)} {_plain(entry.module)}!{_plain(entry.name)}"
+            f"  {addresses.plain(entry.rva)} {_plain(_name(entry.module))}!{_plain(_name(entry.name))}"
             f" [{SOURCE_LABELS.get(entry.source, entry.source)}]"
         )
     _more(lines, len(entries))
@@ -361,17 +374,17 @@ def render_scan_text(scan: ScanInput, *, title: str = "IAT scan", view_base: Opt
         lines.append(f"unresolved {addresses.plain(rva)}: {value:#x}")
     _more(lines, len(analysis.unresolved))
     for slot in analysis.rejected[:MAX_REPORT_ROWS]:
-        lines.append(f"rejected {addresses.plain(slot.rva)} {_plain(slot.display_name)}: {_plain(slot.reason)}")
+        lines.append(f"rejected {addresses.plain(slot.rva)} {_plain(_name(slot.display_name))}: {_plain(slot.reason)}")
     _more(lines, len(analysis.rejected))
     for item in analysis.disagreements[:MAX_REPORT_ROWS]:
         lines.append(
-            f"disagreement {addresses.plain(item.rva)}: import directory {_plain(item.directory)}, "
-            f"slot value {_plain(item.scan)} ({item.value:#x})"
+            f"disagreement {addresses.plain(item.rva)}: import directory {_plain(_name(item.directory))}, "
+            f"slot value {_plain(_name(item.scan))} ({item.value:#x})"
         )
     _more(lines, len(analysis.disagreements))
     for item in analysis.delay:
         lines.append(
-            f"delay-load {_plain(item.module)} at {addresses.plain(item.iat_rva)}: {item.action} ({_plain(item.detail)})"
+            f"delay-load {_plain(_name(item.module))} at {addresses.plain(item.iat_rva)}: {item.action} ({_plain(item.detail)})"
         )
     lines += [f"note: {_plain(note)}" for note in analysis.notes]
     return "\n".join(lines) + "\n"
@@ -498,7 +511,7 @@ def render_rebuild_markdown(
             "|---|---|",
         ]
         for module, count in module_counts(imports):
-            lines.append(f"| {escape_markdown(module)} | {count} |")
+            lines.append(f"| {escape_markdown(_name(module))} | {count} |")
     else:
         lines.append("The import directory was not rebuilt.")
     rows = _problem_rows(result)
@@ -507,7 +520,7 @@ def render_rebuild_markdown(
         name, rule = addresses.headers("Slot")
         lines += ["", f"| {name} | Candidate | Problem |", f"|{rule}|---|---|"]
         for rva, candidate, problem in rows[:MAX_REPORT_ROWS]:
-            lines.append(f"| {addresses.cells(rva)} | {escape_markdown(candidate)} | {escape_markdown(problem)} |")
+            lines.append(f"| {addresses.cells(rva)} | {escape_markdown(_name(candidate))} | {escape_markdown(problem)} |")
         if len(rows) > MAX_REPORT_ROWS:
             lines.append(f"\n{len(rows) - MAX_REPORT_ROWS} more slots are not shown.")
     if result.warnings:
@@ -550,11 +563,11 @@ def render_rebuild_text(
     for name, rva, vsize, offset, size, flags in _section_rows(header):
         lines.append(f"  {_plain(name):<8} rva {rva} vsize {vsize} raw {offset}+{size} {flags}")
     for module, count in module_counts(result.imports):
-        lines.append(f"  imports {_plain(module)}: {count}")
+        lines.append(f"  imports {_plain(_name(module))}: {count}")
     addresses = _Addresses(result.image_base, view_base, None)
     rows = _problem_rows(result)
     for rva, candidate, problem in rows[:MAX_REPORT_ROWS]:
-        lines.append(f"not imported {addresses.plain(rva)} {_plain(candidate)}: {_plain(problem)}")
+        lines.append(f"not imported {addresses.plain(rva)} {_plain(_name(candidate))}: {_plain(problem)}")
     _more(lines, len(rows))
     lines += [f"note: {_plain(note)}" for note in result.warnings]
     return "\n".join(lines) + "\n"

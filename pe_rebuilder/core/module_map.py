@@ -60,13 +60,14 @@ __all__ = [
     "VERSION",
     "ModuleSpec",
     "dump_module_map",
+    "module_spec_problem",
     "parse_module_map",
 ]
 
 FORMAT = "pe-rebuilder-module-map"
 VERSION = 3
 VERSIONS = (1, 2, 3)
-MAX_MODULE_MAP_SIZE = 16 * 1024 * 1024
+MAX_MODULE_MAP_SIZE = 64 * 1024 * 1024
 MAX_MODULES = 4096
 MAX_PATH_LENGTH = 4096
 MAX_ALIASES = 1024
@@ -244,6 +245,22 @@ def _table(table: dict[int, str], spec: ModuleSpec) -> dict[str, Any]:
     return out
 
 
+def module_spec_problem(spec: ModuleSpec) -> Optional[str]:
+    """Why the name, path or size of ``spec`` cannot be written to a module map
+    (the checks :func:`parse_module_map` applies), or None when they can."""
+    try:
+        name = parse_text(spec.name, "the module name", MAX_DLL_NAME_LENGTH)
+        if any(char in name for char in "\\/:"):
+            raise ParseError(f"the module name {name!r} must be a file name without a path")
+        if spec.path is not None:
+            parse_text(spec.path, f"{name}: the path", MAX_PATH_LENGTH)
+        if spec.size > MAX_IMAGE_SIZE:
+            raise ParseError(f"{name}: size {spec.size:#x} exceeds the {MAX_IMAGE_SIZE:#x}-byte limit")
+    except ParseError as exc:
+        return str(exc)
+    return None
+
+
 def dump_module_map(modules: Sequence[ModuleSpec]) -> str:
     """Serialize ``modules`` so that :func:`parse_module_map` returns them again
     (in the lowest version that describes every module)."""
@@ -266,6 +283,6 @@ def dump_module_map(modules: Sequence[ModuleSpec]) -> str:
         if spec.hints:
             item["hints"] = {name: spec.hints[name] for name in sorted(spec.hints)}
         items.append(item)
-    text = json.dumps({"format": FORMAT, "version": version, "modules": items}, indent=2, ensure_ascii=False)
+    text = json.dumps({"format": FORMAT, "version": version, "modules": items}, indent=2, ensure_ascii=True)
     parse_module_map(text)  # never emit what cannot be read back
     return text + "\n"

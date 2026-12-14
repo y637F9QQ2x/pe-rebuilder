@@ -58,6 +58,7 @@ __all__ = [
     "log_warn",
     "queue_answers",
     "reset",
+    "run_progress_dialog",
     "set_ui_enabled",
     "show_markdown_report",
     "show_message_box",
@@ -412,12 +413,34 @@ def get_save_filename_input(prompt: str, ext: str = "", default_name: str = "") 
     return _answer("get_save_filename_input")
 
 
+def _cstr(value: Any) -> Any:
+    """Like the real ``_binaryninjacore.cstr``: strings cross into the core
+    encoded as strict UTF-8 (a lone surrogate raises UnicodeEncodeError)."""
+    if isinstance(value, str):
+        value.encode("utf-8")
+    return value
+
+
+progress_dialogs: list[str] = []
+progress_cancelled = False
+"""Set to make the progress callback of :func:`run_progress_dialog` report a cancel."""
+
+
+def run_progress_dialog(title: str, can_cancel: bool, task: Callable[[Callable[[int, int], bool]], None]) -> bool:
+    """Mirror of ``binaryninja.interaction.run_progress_dialog`` (run synchronously)."""
+    progress_dialogs.append(title)
+    task(lambda current, maximum: not progress_cancelled)
+    return not progress_cancelled
+
+
 def show_message_box(
     title: str,
     text: str,
     buttons: MessageBoxButtonSet = MessageBoxButtonSet.OKButtonSet,
     icon: MessageBoxIcon = MessageBoxIcon.InformationIcon,
 ) -> MessageBoxButtonResult:
+    _cstr(title)
+    _cstr(text)
     message_boxes.append({"title": title, "text": text, "buttons": buttons, "icon": icon})
     default = MessageBoxButtonResult.OKButton if buttons == MessageBoxButtonSet.OKButtonSet else MessageBoxButtonResult.NoButton
     return _answer("show_message_box", default)
@@ -454,6 +477,8 @@ class Symbol:
             raise ValueError("symbol address must be a non-negative int")
         if not isinstance(short_name, str):
             raise TypeError("short_name must be a str")
+        for name in (short_name, full_name, raw_name):
+            _cstr(name)  # BNCreateSymbol passes every name through cstr
         self.type = SymbolType(sym_type)
         self.address = addr
         self.short_name = short_name
@@ -717,6 +742,7 @@ class FakeBinaryView:
     def set_comment_at(self, addr: int, comment: str) -> None:
         if not isinstance(comment, str):
             raise TypeError("comment must be a str")
+        _cstr(comment)
         previous = self.comments.get(addr)
         if comment:
             self.comments[addr] = comment
@@ -789,6 +815,9 @@ def reset() -> None:
     interaction_calls.clear()
     reports.clear()
     message_boxes.clear()
+    progress_dialogs.clear()
+    global progress_cancelled
+    progress_cancelled = False
     main_thread_calls.clear()
     log.reset()
     debugger.reset()

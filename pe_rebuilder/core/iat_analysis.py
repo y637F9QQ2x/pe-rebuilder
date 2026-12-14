@@ -449,6 +449,13 @@ def analyze_iat(
         raise ScanError(f"trace_hops must be between 1 and {MAX_TRACE_HOPS}")
     blob = bytes(image)
     size = header.pointer_size
+    if (
+        isinstance(image_base, bool)
+        or not isinstance(image_base, int)
+        or image_base < 0
+        or image_base + len(blob) > 1 << (8 * size)
+    ):
+        raise ScanError(f"image base {image_base!r} does not fit a {'PE32+' if size == 8 else 'PE32'} image")
     notes: list[str] = []
     user_ranges = _clip(opts.ranges, len(blob))
 

@@ -159,6 +159,10 @@ the command asks before writing the file, and the report starts with
 **Dump Image Without Rebuilding Imports...** only converts the layout and keeps
 the import directory found in memory; it puts the lookup values back into the
 IAT slots (as they are on disk before binding) and clears binding time stamps.
+Bound delay-load IAT slots are reset to their delay-load thunks and the module
+handle variables are cleared, as Rebuild PE does; a delay-loaded DLL whose
+bound slots cannot be reset is reported, as its IAT still holds addresses of the
+dumped process.
 It warns about descriptors without `OriginalFirstThunk` (Borland/Delphi, old
 linkers), whose IAT then holds addresses the loader cannot read as names.
 
@@ -263,7 +267,12 @@ all their names (setting *Embed Exports in Module Maps*), so the map stays exact
 when DLL files on disk are updated, modules were patched in memory or have no
 file.
 *Load Module Map...* reports DLL files that are missing and modules that
-overlap.
+overlap. Network and device paths (`\\server\share\...`, `\\?\UNC\...`,
+`\\.\pipe\...`) are not checked, as that can block for a long time; the
+message lists them as not checked. *Save Module Map from Debugger...* leaves
+out, with a note, a module whose name, path or size a map cannot hold (for
+example a name with `:`, such as a DLL loaded from an alternate data stream, or
+a name longer than 255 characters).
 
 ## Import overrides
 
@@ -312,7 +321,7 @@ The settings are in the **PE Rebuilder** group of Binary Ninja's settings.
 | `pe_rebuilder.resolveForwarders` | Resolve Forwarded Exports | on | Follow forwarded exports when attributing IAT slots. |
 | `pe_rebuilder.trimTrailingZeros` | Trim Trailing Zeros | off | Drop the zero bytes at the end of each section's file data. |
 | `pe_rebuilder.clearDynamicBase` | Clear DYNAMIC_BASE | off | Clear DYNAMIC_BASE so Windows loads the file at the address it was dumped from. |
-| `pe_rebuilder.repairHeaders` | Repair Damaged Headers | on | Repair damaged alignments and section tables (sort, merge entries that start at the same address, drop entries at RVA 0, fix sizes). |
+| `pe_rebuilder.repairHeaders` | Repair Damaged Headers | on | Repair damaged alignments and section tables (sort, merge entries that start at the same address, drop entries at RVA 0, fix sizes), and recover data directories that a NumberOfRvaAndSizes below 16 hides when they lie inside the image. |
 | `pe_rebuilder.iatMaxGap` | IAT Maximum Gap | 1 | Slots that may separate two hits of one IAT run. |
 | `pe_rebuilder.iatMinRun` | IAT Minimum Run Length | 1 | Runs with fewer resolved slots are ignored. |
 | `pe_rebuilder.importSectionName` | Import Section Name | `.imports` | Name of the new import section (1 to 8 Latin-1 characters). |

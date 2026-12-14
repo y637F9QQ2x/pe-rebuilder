@@ -42,7 +42,7 @@ pytestmark = pytest.mark.skipif(API is None, reason="no Binary Ninja Python API 
 MODULE_FUNCTIONS = {
     "log.py": ["log_debug", "log_info", "log_warn", "log_error"],
     "interaction.py": ["get_address_input", "get_choice_input", "get_open_filename_input", "get_save_filename_input",
-                       "get_text_line_input", "show_message_box", "show_markdown_report"],
+                       "get_text_line_input", "run_progress_dialog", "show_message_box", "show_markdown_report"],
     "__init__.py": ["core_ui_enabled"],
 }
 CLASS_METHODS = {

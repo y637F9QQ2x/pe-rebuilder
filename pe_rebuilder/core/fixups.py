@@ -84,11 +84,14 @@ def _u(blob: bytes, offset: int, size: int) -> Optional[int]:
     return int.from_bytes(blob[offset : offset + size], "little")
 
 
-def _has_data(blob: bytes, start: int, stop: int) -> bool:
+def _has_data(blob: bytes, start: int, stop: int, is_cancelled: Optional[CancelCallback] = None) -> bool:
     """True when ``blob[start:stop]`` holds a non-zero byte.  The test runs over
     windows of :data:`_DATA_WINDOW` bytes, so no single C-level call scans a
-    whole large section (which would hold the GIL for a long time)."""
+    whole large section (which would hold the GIL for a long time); the cancel
+    callback is polled for each window."""
     for window in range(start, stop, _DATA_WINDOW):
+        if is_cancelled is not None and is_cancelled():
+            raise Cancelled("relocation analysis cancelled")
         end = min(stop, window + _DATA_WINDOW)
         if blob.count(0, window, end) != end - window:
             return True
@@ -227,7 +230,7 @@ def analyze_relocations(
     code_with_data = []
     for section in header.sections:
         if section.characteristics & (SCN_MEM_EXECUTE | SCN_CNT_CODE):
-            if _has_data(blob, section.vaddr, min(len(blob), section.vaddr + section.virtual_extent)):
+            if _has_data(blob, section.vaddr, min(len(blob), section.vaddr + section.virtual_extent), is_cancelled):
                 code_with_data.append(section.name)
     uncovered = tuple(name for name in code_with_data if name not in target_sections)
     entry_section = header.section_for_rva(header.entry_point) if header.entry_point else None
@@ -250,7 +253,9 @@ def analyze_relocations(
     )
 
 
-def relocated_pointers(image: Buffer, header: PEHeader) -> list[int]:
+def relocated_pointers(
+    image: Buffer, header: PEHeader, *, is_cancelled: Optional[CancelCallback] = None
+) -> list[int]:
     """The values of the pointers the base relocation directory describes
     (HIGHLOW and DIR64 entries as wide as a pointer), in directory order.
 
@@ -275,6 +280,8 @@ def relocated_pointers(image: Buffer, header: PEHeader) -> list[int]:
             scanned += 1
             if scanned > MAX_RELOCATION_SLOTS:
                 return values
+            if is_cancelled is not None and scanned % _CANCEL_POLL == 0 and is_cancelled():
+                raise Cancelled("reading the relocated pointers was cancelled")
             entry = struct.unpack_from("<H", blob, position + 8 + 2 * index)[0]
             kind, target = entry >> 12, page + (entry & 0xFFF)
             if kind in (_HIGHLOW, _DIR64) and _WIDTH[kind] >= width:
@@ -380,7 +387,7 @@ def infer_load_base(
     result is None.  ``is_cancelled()`` is polled for every candidate base; a
     true result raises :class:`.errors.Cancelled`."""
     blob = bytes(image)
-    values = sorted(relocated_pointers(blob, header))
+    values = sorted(relocated_pointers(blob, header, is_cancelled=is_cancelled))
     count = len(values)
     if count < MIN_INFERENCE_POINTERS:
         return None
@@ -393,19 +400,28 @@ def infer_load_base(
 
     if preferred is not None and inside(preferred) >= quorum:
         return preferred
-    # The largest number of pointers that fit one image-sized window.
+    def poll(index: int) -> None:
+        if is_cancelled is not None and index % _CANCEL_POLL == 0 and is_cancelled():
+            raise Cancelled("load base inference cancelled")
+
+    # The largest number of pointers that fit one image-sized window; the
+    # windows themselves are only collected once that number makes a quorum.
     best, low = 0, 0
-    windows: list[tuple[int, int]] = []
     for high in range(count):
+        poll(high)
         while values[high] - values[low] >= size:
             low += 1
-        fitted = high - low + 1
-        if fitted > best:
-            best, windows = fitted, []
-        if fitted == best:
-            windows.append((low, high))
+        best = max(best, high - low + 1)
     if best < quorum:
         return None
+    windows: list[tuple[int, int]] = []
+    low = 0
+    for high in range(count):
+        poll(high)
+        while values[high] - values[low] >= size:
+            low += 1
+        if high - low + 1 == best:
+            windows.append((low, high))
     # Each best window allows the bases values[high] - size < base <= values[low].
     intervals: list[list[int]] = []
     for first, last in sorted((max(0, values[high] - size + 1), values[low]) for low, high in windows):

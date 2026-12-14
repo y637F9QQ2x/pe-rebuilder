@@ -36,6 +36,7 @@ from .constants import (
     DIR_EXPORT,
     DIR_LOAD_CONFIG,
     DIR_RESOURCE,
+    DIR_SECURITY,
     DIR_TLS,
     DIRECTORY_NAMES,
     DLLCHAR_DYNAMIC_BASE,
@@ -47,13 +48,16 @@ from .constants import (
     MAX_THUNK_RVA,
     MIN_FILE_ALIGNMENT,
     NUMBER_OF_DIRECTORY_ENTRIES,
+    OPT_DATA_DIRECTORIES_32,
+    OPT_DATA_DIRECTORIES_64,
     ORDINAL_FLAG32,
     ORDINAL_FLAG64,
     PAGE_SIZE,
+    PE32_PLUS_MAGIC,
     SCN_CNT_CODE,
     SCN_MEM_EXECUTE,
 )
-from .directories import read_import_directory, slot_value
+from .directories import read_delay_directory, read_import_directory, slot_value
 from .errors import BuildError, Cancelled, LayoutError
 from .exports import ExportIndex
 from .fixups import (
@@ -69,7 +73,7 @@ from .fixups import (
     tls_patches,
 )
 from .geometry import next_section_rva
-from .iat_analysis import DELAY_KEEP, AnalysisOptions, IATAnalysis, analyze_iat
+from .iat_analysis import DELAY_KEEP, AnalysisOptions, IATAnalysis, _delay, analyze_iat
 from .iat_scan import IATScanResult
 from .import_builder import ImportTable, build_import_table, parse_imports
 from .layout import unmap_sections
@@ -236,6 +240,9 @@ def repair_header(header: PEHeader, image_length: int) -> tuple[PEHeader, list[s
       end of the image (``max(image_length, SizeOfImage)``), gets the size of the
       space up to the next section (or the end).
     * IMAGE_FILE_EXECUTABLE_IMAGE is set.
+    * Data directories hidden by a NumberOfRvaAndSizes below 16 (while the
+      optional header still holds all 16 entries) are used again when they
+      lie inside the image.
 
     Returns the repaired header and a note for every change.
     """
@@ -300,6 +307,7 @@ def repair_header(header: PEHeader, image_length: int) -> tuple[PEHeader, list[s
     if not characteristics & FILE_EXECUTABLE_IMAGE:
         notes.append("IMAGE_FILE_EXECUTABLE_IMAGE was set")
         characteristics |= FILE_EXECUTABLE_IMAGE
+    directories = _hidden_directories(header, image_end, notes)
     if not notes:
         return header, notes
     return (
@@ -309,9 +317,40 @@ def repair_header(header: PEHeader, image_length: int) -> tuple[PEHeader, list[s
             section_alignment=section_alignment,
             sections=repaired,
             characteristics=characteristics,
+            data_directories=directories,
         ),
         notes,
     )
+
+
+def _hidden_directories(header: PEHeader, image_end: int, notes: list[str]) -> list[DataDirectory]:
+    """The header's data directories plus those that a NumberOfRvaAndSizes
+    below 16 hides although the optional header holds them (an anti-dump
+    edit; the rebuilt file always has 16 entries): an entry is used again when
+    it lies inside the image."""
+    directories = list(header.data_directories)
+    shown = len(directories)
+    if shown >= NUMBER_OF_DIRECTORY_ENTRIES:
+        return directories
+    start = OPT_DATA_DIRECTORIES_64 if header.magic == PE32_PLUS_MAGIC else OPT_DATA_DIRECTORIES_32
+    available = min(NUMBER_OF_DIRECTORY_ENTRIES, max(0, header.size_of_optional_header - start) // 8)
+    table = header.e_lfanew + 24 + start  # signature and file header, then the optional header
+    raw = header.raw_headers
+    recovered = []
+    for index in range(shown, available):
+        offset = table + index * 8
+        if offset + 8 > len(raw):
+            break
+        rva, size = struct.unpack_from("<II", raw, offset)
+        if index != DIR_SECURITY and rva and size and rva + size <= image_end:  # Security holds a file offset
+            directories += [DataDirectory()] * (index - len(directories)) + [DataDirectory(rva, size)]
+            recovered.append(DIRECTORY_NAMES[index])
+    if recovered:
+        notes.append(
+            f"NumberOfRvaAndSizes was {header.number_of_rva_and_sizes}, which hides data directories the header "
+            f"still holds; {', '.join(recovered)} were recovered"
+        )
+    return directories
 
 
 def _directories(header: PEHeader) -> list[DataDirectory]:
@@ -429,6 +468,35 @@ def _restore_lookup_values(
     return restored
 
 
+def _reset_delay_slots(
+    blob: bytes,
+    header: PEHeader,
+    image_base: int,
+    notes: list[str],
+    is_cancelled: Optional[CancelCallback] = None,
+) -> list[tuple[int, bytes]]:
+    """Dump mode: patches that reset bound delay-load IAT slots to their
+    delay-load thunks and clear the stored module handles (as Rebuild PE does);
+    a descriptor whose slots cannot be reset is reported."""
+    delays, problems = read_delay_directory(blob, header, image_base)
+    if problems:
+        notes.append(f"{len(problems)} problem(s) in the delay-load directory: {problems[0]}")
+    outcomes, patches, _entries = _delay(blob, header, image_base, delays, DELAY_KEEP, [], is_cancelled)
+    reset = [outcome for outcome in outcomes if outcome.action == "delayed" and outcome.bound]
+    if reset:
+        notes.append(
+            f"{sum(outcome.bound for outcome in reset)} bound delay-load IAT slot(s) of "
+            f"{len(reset)} module(s) were reset to their delay-load thunks"
+        )
+    for outcome in outcomes:
+        if outcome.action == "imported":
+            notes.append(
+                f"the delay-load IAT of {outcome.module} still holds {outcome.bound} resolved address(es) of the "
+                "dumped process (no delay-load thunk to reset them to); use Rebuild PE to rebuild the imports instead"
+            )
+    return patches
+
+
 def rebuild_pe(
     mapped_data: Buffer,
     module_exports: ExportsInput = None,
@@ -490,6 +558,14 @@ def rebuild_pe(
         notes.extend(fixes)
     base = header.image_base if image_base is None else image_base
     size = header.pointer_size
+    if (
+        isinstance(base, bool)
+        or not isinstance(base, int)
+        or base < 0
+        or base + len(blob) > 1 << (8 * size)
+    ):
+        # Checked before any base + RVA value is packed into a pointer.
+        raise BuildError(f"image base {base!r} does not fit a {'PE32+' if size == 8 else 'PE32'} image")
     image = bytearray(blob)
     entry_point = header.entry_point if oep is None else oep
     entry_source = oep_source or ("the header's AddressOfEntryPoint" if oep is None else "given by the caller")
@@ -580,6 +656,7 @@ def rebuild_pe(
             notes.append(import_problem)
     else:
         restored_values = _restore_lookup_values(image, header, notes, is_cancelled)
+        patches += _reset_delay_slots(blob, header, base, notes, is_cancelled)
         if restored_values and header.directory(DIR_BOUND_IMPORT).is_present:
             directories = _directories(header)
             directories[DIR_BOUND_IMPORT] = DataDirectory()

@@ -16,7 +16,7 @@ from typing import Optional
 from .byte_reader import Buffer
 from .constants import MAX_IMAGE_SIZE
 from .errors import LayoutError
-from .geometry import check_alignments, is_low_alignment, virtual_end
+from .geometry import check_alignments, check_section_order, is_low_alignment, virtual_end
 from .pe_parser import PEHeader, Section, effective_raw_offset, parse_pe_header
 from .util import align_up, is_power_of_two
 from .writer import write_pe
@@ -103,6 +103,8 @@ def unmap_sections(
     """
     blob = bytes(mapped_data)
     check_alignments(header.file_alignment, header.section_alignment)
+    # write_pe rejects these sections anyway: do it before copying each one.
+    check_section_order(header.sections, header.section_alignment)
     low = is_low_alignment(header.section_alignment)
     trim = trim_trailing_zeros and not low
     result = []
