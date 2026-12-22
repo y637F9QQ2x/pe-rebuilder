@@ -45,6 +45,8 @@ from .constants import (
     MAX_FILE_ALIGNMENT,
     MAX_IMAGE_SIZE,
     MAX_SECTION_ALIGNMENT,
+    MACHINE_AMD64,
+    MACHINE_I386,
     MAX_THUNK_RVA,
     MIN_FILE_ALIGNMENT,
     NUMBER_OF_DIRECTORY_ENTRIES,
@@ -574,9 +576,17 @@ def rebuild_pe(
     # ---- run-time state in the headers' data structures
     relocations = analyze_relocations(blob, header, base, is_cancelled=is_cancelled)
     load_config = read_load_config(blob, header, base)
+    notes.extend(f"load config: {problem}; it was left unchanged" for problem in load_config.problems)
+    # The stubs are x86 byte patterns (ret, jmp rax): other machines keep their pointers.
+    restore_cfg = opts.restore_cfg_pointers and header.machine in (MACHINE_I386, MACHINE_AMD64)
+    if opts.restore_cfg_pointers and not restore_cfg and load_config.runtime_cfg_slots:
+        notes.append(
+            f"the CFG pointers were not repaired: stubs are only looked for in x86 and x64 code, not "
+            f"{header.machine_name} code"
+        )
     stubs = (
         find_nop_stubs(blob, header, is_cancelled=is_cancelled)
-        if opts.restore_cfg_pointers and load_config.runtime_cfg_slots
+        if restore_cfg and load_config.runtime_cfg_slots
         else None
     )
     config_patches, cfg_restored, cfg_missing = load_config_patches(
@@ -593,7 +603,7 @@ def rebuild_pe(
         notes.append(
             f"{', '.join(cfg_restored)} held run-time addresses; they now point to equivalent stubs in the image"
         )
-    runtime_cfg = load_config.runtime_cfg_slots if not opts.restore_cfg_pointers else []
+    runtime_cfg = load_config.runtime_cfg_slots if not restore_cfg else []
     missing = list(cfg_missing) + [slot.label for slot in runtime_cfg]
     if missing:
         notes.append(
@@ -605,16 +615,31 @@ def rebuild_pe(
     entry_section = header.section_for_rva(entry_point)
     stub_section = header.section_for_rva(header.entry_point)
     removed: tuple[TlsCallback, ...] = ()
+    notes.extend(f"TLS directory: {problem}" for problem in tls.problems)
     if tls.callbacks:
         if opts.tls_callbacks == TLS_CLEAR:
             keep: Callable[[TlsCallback], bool] = lambda callback: False  # noqa: E731
         elif opts.tls_callbacks == TLS_CLEAR_OUTSIDE_ENTRY and entry_section is not None:
             keep = lambda callback: callback.section == entry_section.name  # noqa: E731
         else:
+            if opts.tls_callbacks == TLS_CLEAR_OUTSIDE_ENTRY:
+                notes.append(
+                    f"the TLS callback policy was not applied: the entry point (RVA {entry_point:#x}) is in no "
+                    "section, so every TLS callback was kept"
+                )
             keep = lambda callback: True  # noqa: E731
         removed = tuple(callback for callback in tls.callbacks if not keep(callback))
+        if removed and tls.truncated and len(removed) < len(tls.callbacks):
+            # Rewriting the array would end it before the callbacks that were not read.
+            notes.append(
+                f"the TLS callback policy was not applied: the array holds at least {len(tls.callbacks) + 1} "
+                f"callbacks and only the first {len(tls.callbacks)} were read, so every callback was kept"
+            )
+            removed = ()
         patches += tls_patches(tls, keep, size)
-        if removed:
+        if removed and tls.truncated:
+            notes.append(f"at least {len(removed) + 1} TLS callback(s) were removed")
+        elif removed:
             notes.append(f"{len(removed)} TLS callback(s) were removed")
         elif stub_section is not None and entry_section is not None and stub_section.name != entry_section.name:
             suspicious = [callback for callback in tls.callbacks if callback.section == stub_section.name]

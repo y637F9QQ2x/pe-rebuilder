@@ -758,7 +758,11 @@ def rebuild_with_oep_here(bv: Any, address: int) -> None:
     """The selected address is the entry point of the image that contains it:
     the view's module, or (with the debugger) another module of the process or
     a PE image mapped by hand."""
-    source, rva = adapter.source_containing(bv, address, infer_base=False)
+    # The search for an image below the address can read many pages: not on the main thread.
+    source, rva = _with_progress(
+        f"{TITLE}: Rebuild PE",
+        lambda cancelled: adapter.source_containing(bv, address, infer_base=False, is_cancelled=cancelled),
+    )
     _start_rebuild(bv, _title_for(source), source, oep=rva, oep_source=_EP_PICKED, rebuild_imports=True, remember=rva)
 
 
@@ -925,7 +929,11 @@ def _start_scan(
 ) -> None:
     if source is None:
         if selection is not None:
-            source = adapter.source_containing(bv, selection[0], infer_base=False)[0]
+            start = selection[0]
+            source = _with_progress(
+                f"{TITLE}: {title}",
+                lambda cancelled: adapter.source_containing(bv, start, infer_base=False, is_cancelled=cancelled),
+            )[0]
         else:
             source = adapter.image_source(bv, infer_base=False)
     problems: list[str] = []

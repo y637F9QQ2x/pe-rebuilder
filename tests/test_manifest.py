@@ -61,7 +61,7 @@ def test_metadata_version(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.fullmatch(version)
-    assert version == "1.0.4" == __version__
+    assert version == "1.0.5" == __version__
 
 
 def test_types(manifest):
@@ -196,6 +196,7 @@ def test_workflows():
     ci = _read(".github/workflows/ci.yml")
     assert "python -m coverage run -m pytest tests/" in ci and "python -m coverage report" in ci
     assert "os: [ubuntu-latest, windows-latest]" in ci and "fail-fast: false" in ci
+    assert "macos" not in ci.lower()
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
     release = _read(".github/workflows/release.yml")
     assert "uses: Vector35/plugin_actions@v1" in release and "workflow_dispatch:" in release
@@ -203,6 +204,14 @@ def test_workflows():
 
 def _readme() -> str:
     return _read("README.md")
+
+
+def test_readme_development_matches_ci():
+    readme = _readme()
+    development = readme[readme.index("## Development") : readme.index("## License")]
+    assert "on Windows and Linux with Python 3.10 to 3.13" in development
+    assert "macos" not in development.lower()  # CI has no macOS job
+    assert "`PE_REBUILDER_PERF=1`" in development  # the opt-in time budgets are documented
 
 
 def test_readme_documents_commands_and_settings():

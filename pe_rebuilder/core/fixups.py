@@ -276,14 +276,20 @@ def relocated_pointers(
         page, size = struct.unpack_from("<II", blob, position)
         if size < 8 or size % 2 or position + size > end:
             break
-        for index in range((size - 8) // 2):
+        count = (size - 8) // 2
+        index = 0
+        while index < count:
             scanned += 1
             if scanned > MAX_RELOCATION_SLOTS:
                 return values
             if is_cancelled is not None and scanned % _CANCEL_POLL == 0 and is_cancelled():
                 raise Cancelled("reading the relocated pointers was cancelled")
             entry = struct.unpack_from("<H", blob, position + 8 + 2 * index)[0]
+            index += 1
             kind, target = entry >> 12, page + (entry & 0xFFF)
+            if kind == _HIGHADJ:
+                index += 1  # the next entry holds the low half of the adjustment, as in analyze_relocations
+                continue
             if kind in (_HIGHLOW, _DIR64) and _WIDTH[kind] >= width:
                 value = _u(blob, target, width)
                 if value is not None:
@@ -491,6 +497,9 @@ class TlsReport:
     array_rva: int = 0
     callbacks: tuple[TlsCallback, ...] = ()
     problems: tuple[str, ...] = ()
+    truncated: bool = False
+    """True when the array holds more than :data:`MAX_TLS_CALLBACKS`
+    callbacks and only the first ones are in ``callbacks``."""
 
 
 def read_tls(image: Buffer, header: PEHeader, image_base: int) -> TlsReport:
@@ -511,6 +520,7 @@ def read_tls(image: Buffer, header: PEHeader, image_base: int) -> TlsReport:
         return TlsReport(True, problems=(f"the TLS callback array at {array_va:#x} is outside the image",))
     callbacks = []
     problems = []
+    truncated = False
     for index in range(MAX_TLS_CALLBACKS + 1):
         slot = array_rva + index * size
         value = _u(blob, slot, size)
@@ -520,20 +530,26 @@ def read_tls(image: Buffer, header: PEHeader, image_base: int) -> TlsReport:
         if value == 0:
             break
         if index == MAX_TLS_CALLBACKS:
-            problems.append(f"more than {MAX_TLS_CALLBACKS} TLS callbacks; the rest was ignored")
+            problems.append(
+                f"more than {MAX_TLS_CALLBACKS} TLS callbacks (at least {MAX_TLS_CALLBACKS + 1}); only the first "
+                f"{MAX_TLS_CALLBACKS} were read"
+            )
+            truncated = True
             break
         rva = value - image_base
         inside = 0 <= rva < len(blob)
         section = header.section_for_rva(rva) if inside else None
         callbacks.append(TlsCallback(slot, value, rva if inside else None, section.name if section else ""))
-    return TlsReport(True, array_rva, tuple(callbacks), tuple(problems))
+    return TlsReport(True, array_rva, tuple(callbacks), tuple(problems), truncated)
 
 
 def tls_patches(report: TlsReport, keep: Callable[[TlsCallback], bool], pointer_size: int) -> list[Patch]:
     """Rewrite the callback array with only the callbacks ``keep`` accepts
-    (in their order), zero-terminated.  No patch when all are kept."""
+    (in their order), zero-terminated.  No patch when all are kept, nor when
+    the array was only partly read (``report.truncated``) and some are kept:
+    the terminator would then also disable the callbacks that were not read."""
     kept = [callback for callback in report.callbacks if keep(callback)]
-    if len(kept) == len(report.callbacks):
+    if len(kept) == len(report.callbacks) or (report.truncated and kept):
         return []
     fmt = "<Q" if pointer_size == 8 else "<I"
     data = b"".join(struct.pack(fmt, callback.address) for callback in kept)

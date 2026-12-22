@@ -229,7 +229,7 @@ def test_entry_point_matches_the_template():
 def test_package_version():
     from pe_rebuilder import __version__
 
-    assert __version__ == "1.0.4"
+    assert __version__ == "1.0.5"
 
 
 def test_test_layout():
@@ -239,3 +239,25 @@ def test_test_layout():
     assert {"conftest.py", "test_adapter.py", "test_manifest.py", "test_registration.py"} <= names
     assert {"test_core_pe_parser.py", "test_core_layout.py", "test_core_iat_scan.py",
             "test_core_import_builder.py", "test_core_writer.py", "test_core_fuzz.py"} <= names
+
+
+def test_time_budget_asserts_are_opt_in():
+    """No assertion compares a clock delta in the default suite: each one is
+    inside an ``if os.environ.get("PE_REBUILDER_PERF"):`` block."""
+    clocks = {"monotonic", "perf_counter", "process_time", "time"}
+    for path in _sources(os.path.join(ROOT, "tests")):
+        with open(path, encoding="utf-8") as handle:
+            tree = ast.parse(handle.read(), path)
+        gated: set[int] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.If) and "PE_REBUILDER_PERF" in ast.unparse(node.test):
+                gated.update(id(child) for statement in node.body for child in ast.walk(statement))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Assert) or id(node) in gated:
+                continue
+            calls = [
+                call for call in ast.walk(node.test)
+                if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                and isinstance(call.func.value, ast.Name) and call.func.value.id == "time" and call.func.attr in clocks
+            ]
+            assert not calls, f"{os.path.relpath(path, ROOT)}:{node.lineno} asserts a time budget outside PE_REBUILDER_PERF"

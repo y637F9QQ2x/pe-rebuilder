@@ -30,7 +30,15 @@ from .core.constants import MAX_IMAGE_SIZE, PAGE_SIZE
 from .core.directories import read_import_directory
 from .core.errors import Cancelled, ParseError, PERebuilderError
 from .core.fixups import infer_load_base
-from .core.exports import ExportIndex, ModuleExports, build_export_index, module_key, parse_exports, parse_exports_from_memory
+from .core.exports import (
+    ExportIndex,
+    ModuleExports,
+    build_export_index,
+    export_problems,
+    module_key,
+    parse_exports,
+    parse_exports_from_memory,
+)
 from .core.iat_analysis import IATAnalysis, analyze_iat
 from .core.models import IATEntry, parse_ordinal_name
 from .core.module_map import (
@@ -956,13 +964,19 @@ def _header_candidates(controller: Any, address: int) -> list[int]:
     return list(range(top, low - 1, -PAGE_SIZE))
 
 
-def _mz_candidates(controller: Any, view: Any, address: int) -> Iterator[int]:
+def _mz_candidates(
+    controller: Any, view: Any, address: int, is_cancelled: Optional[CancelCallback] = None
+) -> Iterator[int]:
     """The :func:`_header_candidates` of ``address`` that start with "MZ" in
     ``view``, highest first.  Without a memory map the pages are read in
-    blocks of :data:`READ_CHUNK` bytes, not one read per page."""
+    blocks of :data:`READ_CHUNK` bytes, not one read per page.
+    ``is_cancelled()`` is polled before each read; a true result raises
+    :class:`.core.errors.Cancelled`."""
     starts = _region_starts(controller, address)
     if starts:
         for start in starts:
+            if is_cancelled is not None and is_cancelled():
+                raise Cancelled("the search for the image was cancelled")
             if _safe_read(view, start, 2) == b"MZ":
                 yield start
         return
@@ -970,15 +984,19 @@ def _mz_candidates(controller: Any, view: Any, address: int) -> Iterator[int]:
     first = -(-low // PAGE_SIZE) * PAGE_SIZE  # the lowest candidate page
     block_end = address - address % PAGE_SIZE + PAGE_SIZE
     while block_end > first:
+        if is_cancelled is not None and is_cancelled():
+            raise Cancelled("the search for the image was cancelled")
         block_start = max(first, block_end - READ_CHUNK)
-        data, _ = read_memory(view, block_start, block_end - block_start)
+        data, _ = read_memory(view, block_start, block_end - block_start, is_cancelled=is_cancelled)
         for page in range(block_end - PAGE_SIZE, block_start - 1, -PAGE_SIZE):
             if data[page - block_start : page - block_start + 2] == b"MZ":
                 yield page
         block_end = block_start
 
 
-def source_containing(bv: Any, address: int, *, infer_base: bool = True) -> tuple[ImageSource, int]:
+def source_containing(
+    bv: Any, address: int, *, infer_base: bool = True, is_cancelled: Optional[CancelCallback] = None
+) -> tuple[ImageSource, int]:
     """The image ``address`` of this view lies in, and the address's RVA in it:
     the view's module, else (with the debugger) the module of the process that
     contains it, else a PE image whose MZ header is at a page boundary below it
@@ -986,7 +1004,9 @@ def source_containing(bv: Any, address: int, *, infer_base: bool = True) -> tupl
     addresses of the view are process addresses (with the debugger) or
     addresses of the view.  ``infer_base`` is passed to :func:`image_source`
     for the view's own module and to :func:`address_source` for an image
-    found below the address."""
+    found below the address.  ``is_cancelled()`` is polled while pages are
+    searched for the MZ header; a true result raises
+    :class:`.core.errors.Cancelled`."""
     if not isinstance(address, int) or not 0 <= address < 1 << 64:
         raise AdapterError(f"{address!r} is not an address")
     own: Optional[ImageSource] = None
@@ -1013,7 +1033,7 @@ def source_containing(bv: Any, address: int, *, infer_base: bool = True) -> tupl
                     raise AdapterError(f"{outside}; this view shows the module at {own.annotation_base:#x}")
                 return module_source(bv, module), address - module.base
     view = _controller_view(controller, bv) if controller is not None else bv
-    for start in _mz_candidates(controller, view, address):
+    for start in _mz_candidates(controller, view, address, is_cancelled):
         header = _header_at(view, start)
         if header is None:
             continue
@@ -1675,6 +1695,7 @@ def collect_exports(
     if use_api_sets and resolve_forwarders:
         api_sets, collection.api_sets = _api_sets(bv, source, pointer_size)
     collection.warnings.extend(notes)
+    collection.warnings.extend(export_problems(modules))
     collection.modules = [module.name for module in modules]
     collection.index = build_export_index(modules, resolve_forwarders=resolve_forwarders, api_sets=api_sets)
     collection.exports = collection.index.exports

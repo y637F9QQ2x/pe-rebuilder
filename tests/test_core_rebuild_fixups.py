@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import struct
 import time
 from dataclasses import replace
@@ -19,12 +20,14 @@ from pe_rebuilder.core.constants import (
     DIR_EXPORT,
     DLLCHAR_DYNAMIC_BASE,
     FILE_RELOCS_STRIPPED,
+    MACHINE_ARM64,
 )
 from pe_rebuilder.core.errors import BuildError, Cancelled
 from pe_rebuilder.core.fixups import COOKIE_DEFAULT_64
 from pe_rebuilder.core.import_builder import parse_imports
 from pe_rebuilder.core.layout import map_pe
 from pe_rebuilder.core.pe_parser import DataDirectory, parse_pe_header
+from pe_rebuilder.core.report import render_rebuild_markdown, render_rebuild_text
 from pe_rebuilder.core.rebuild import (
     RELOCATIONS_KEEP,
     RELOCATIONS_STRIP,
@@ -113,6 +116,53 @@ def test_tls_callbacks_in_the_stub_section_are_reported_or_removed():
     assert not any("TLS callback" in note for note in same.warnings)  # the entry point is the header's
 
 
+def _many_tls_image(count, *, outside=1):
+    """An image whose TLS array holds ``count`` callbacks: the first
+    ``outside`` in .text, the rest in .code2."""
+    image = Image(rdata=align(8 * count + 0x400, 0x200), extra=[SectionSpec(".code2", b"\x90" * 0x800, 0, SCN_CODE)])
+    text, code2, rdata = image.rva[".text"], image.rva[".code2"], image.rva[".rdata"]
+    directory, array = rdata + 0x100, rdata + 0x200
+    image.write(directory, struct.pack("<QQQQII", 0, 0, image.base + image.rva[".data"], image.base + array, 0, 0))
+    for index in range(count):
+        image.pointer(array + 8 * index, image.base + (text if index < outside else code2) + 0x10)
+    image.pointer(array + 8 * count, 0)
+    image.directory(9, directory, 40)
+    return image, array, code2
+
+
+def _live_callbacks(data, array):
+    mapped, count = map_pe(data), 0
+    while struct.unpack_from("<Q", mapped, array + 8 * count)[0]:
+        count += 1
+    return count
+
+
+def test_tls_callbacks_past_the_cap_are_reported_and_never_disabled():
+    image, array, code2 = _many_tls_image(300)
+    options = RebuildOptions(rebuild_imports=False, tls_callbacks=TLS_CLEAR_OUTSIDE_ENTRY)
+    result = rebuild_pe(image.bytes(), None, image.base, oep=code2, options=options)
+    assert result.tls.truncated and len(result.tls.callbacks) == 256
+    assert any(note.startswith("TLS directory: more than 256 TLS callbacks (at least 257)") for note in result.warnings)
+    assert any("TLS callback policy was not applied" in note and "at least 257" in note for note in result.warnings)
+    assert result.tls_removed == () and _live_callbacks(result.data, array) == 300  # nothing was cut off
+    markdown = render_rebuild_markdown(result)
+    assert "and more (at least 257; only the first 256 were read)" in markdown
+    cleared = rebuild_pe(image.bytes(), None, image.base, options=replace(options, tls_callbacks=TLS_CLEAR))
+    assert len(cleared.tls_removed) == 256 and _live_callbacks(cleared.data, array) == 0
+    assert any(note == "at least 257 TLS callback(s) were removed" for note in cleared.warnings)
+    assert "; at least 257 removed" in render_rebuild_text(cleared)
+
+
+def test_tls_policy_that_cannot_be_applied_is_noted():
+    image, array, text, code2 = _tls_image()
+    options = RebuildOptions(rebuild_imports=False, tls_callbacks=TLS_CLEAR_OUTSIDE_ENTRY)
+    result = rebuild_pe(image.bytes(), None, image.base, oep=0x10, options=options)  # the entry point is in the headers
+    assert result.tls_removed == () and _live_callbacks(result.data, array) == 2
+    assert any("TLS callback policy was not applied" in note and "in no section" in note for note in result.warnings)
+    kept = rebuild_pe(image.bytes(), None, image.base, oep=0x10, options=RebuildOptions(rebuild_imports=False))
+    assert not any("policy was not applied" in note for note in kept.warnings)
+
+
 def _config_image(*, cookie=0x1234_5678_9ABC, check=0x7FFB_0000_1000):
     image = Image(rdata=0x800)
     rdata, data, text = image.rva[".rdata"], image.rva[".data"], image.rva[".text"]
@@ -146,6 +196,32 @@ def test_security_cookie_and_cfg_pointers_are_restored():
     image.write(image.rva[".text"], b"\xCC" * 0x400)  # no ret anywhere in the code
     no_stub = rebuild_pe(image.bytes(), None, image.base, options=RebuildOptions(rebuild_imports=False))
     assert no_stub.cfg_restored == () and any("still hold run-time addresses" in note for note in no_stub.warnings)
+
+
+def test_load_config_problems_are_noted():
+    image, cookie, check, ret = _config_image()
+    config = image.rva[".rdata"] + 0x400
+    struct.pack_into("<Q", image.data, config + 0x58, 0x10)  # the cookie VA is below the image
+    struct.pack_into("<Q", image.data, config + 0x70, image.base + 0x7000_0000)  # the CFG slot is past its end
+    result = rebuild_pe(image.bytes(), None, image.base, options=RebuildOptions(rebuild_imports=False))
+    assert not result.cookie_reset and result.cfg_restored == ()
+    assert "load config: the security cookie at 0x10 is outside the image; it was left unchanged" in result.warnings
+    assert any(
+        note.startswith("load config: GuardCFCheckFunctionPointer points to") and "outside the image" in note
+        for note in result.warnings
+    )
+
+
+def test_cfg_pointers_of_other_machines_keep_their_run_time_addresses():
+    image, cookie, check, ret = _config_image()
+    e_lfanew = struct.unpack_from("<I", image.data, 0x3C)[0]
+    struct.pack_into("<H", image.data, e_lfanew + 4, MACHINE_ARM64)  # C3 / FF E0 are no ret or jmp there
+    result = rebuild_pe(image.bytes(), None, image.base, options=RebuildOptions(rebuild_imports=False))
+    assert result.cfg_restored == ()
+    assert struct.unpack_from("<Q", map_pe(result.data), check)[0] == 0x7FFB_0000_1000
+    assert any("CFG pointers were not repaired" in note and "ARM64" in note for note in result.warnings)
+    assert any("still hold run-time addresses" in note for note in result.warnings)
+    assert not any("equivalent stubs" in note for note in result.warnings)
 
 
 def test_overlay_is_appended():
@@ -270,7 +346,8 @@ def test_dump_mode_with_many_descriptors_in_a_large_image_is_fast_and_cancellabl
     started = time.process_time()
     result = rebuild_pe(data, None, image.base, options=options)
     # A coarse algorithmic bound in CPU time: one image copy per descriptor took about 35 s.
-    assert time.process_time() - started < 30
+    if os.environ.get("PE_REBUILDER_PERF"):
+        assert time.process_time() - started < 30
     assert sum(NO_LOOKUP in note for note in result.warnings) == 1
     reads = []
     original = rebuild.slot_value

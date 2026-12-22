@@ -288,12 +288,16 @@ def render_scan_markdown(
         lines += ["## Traced stubs", "", f"| {name} | Stub | Export |", f"|{rule}|---|---|"]
         for rva, stub, target in traced[:MAX_REPORT_ROWS]:
             lines.append(f"| {addresses.cells(rva)} | {stub:#x} | {target:#x} |")
+        if len(traced) > MAX_REPORT_ROWS:
+            lines.append(f"\n{len(traced) - MAX_REPORT_ROWS} more traced stubs are not shown.")
         lines.append("")
     unresolved = analysis.unresolved
     if unresolved:
         lines += [f"{_plural(len(unresolved), 'slot')} inside runs match no export:", ""]
         for rva, value in unresolved[:MAX_REPORT_ROWS]:
             lines.append(f"- {addresses.inline(rva)}: {value:#x}")
+        if len(unresolved) > MAX_REPORT_ROWS:
+            lines.append(f"\n{len(unresolved) - MAX_REPORT_ROWS} more unresolved slots are not shown.")
         lines.append("")
     if analysis.disagreements:
         lines += [
@@ -309,6 +313,8 @@ def render_scan_markdown(
                 f"| {addresses.cells(item.rva)} | {escape_markdown(_name(item.directory))} | "
                 f"{escape_markdown(_name(item.scan))} ({item.value:#x}) |"
             )
+        if len(analysis.disagreements) > MAX_REPORT_ROWS:
+            lines.append(f"\n{len(analysis.disagreements) - MAX_REPORT_ROWS} more disagreements are not shown.")
         lines.append("")
     if analysis.delay:
         iat_name, iat_rule = addresses.headers("IAT")
@@ -331,6 +337,8 @@ def render_scan_markdown(
                 f"| {addresses.cells(slot.rva)} | {escape_markdown(_name(slot.display_name))} | {slot.value:#x} | "
                 f"{escape_markdown(slot.reason)} |"
             )
+        if len(analysis.rejected) > MAX_REPORT_ROWS:
+            lines.append(f"\n{len(analysis.rejected) - MAX_REPORT_ROWS} more rejected candidates are not shown.")
         lines.append("")
     if analysis.notes:
         lines += ["## Notes", ""]
@@ -434,7 +442,11 @@ def _fixup_lines(result: RebuildResult) -> list[str]:
         callbacks = ", ".join(
             f"{callback.address:#x} ({callback.section or 'outside the image'})" for callback in result.tls.callbacks
         )
-        lines.append(f"TLS callbacks: {callbacks}" + (f"; {len(result.tls_removed)} removed" if result.tls_removed else ""))
+        if result.tls.truncated:
+            read = len(result.tls.callbacks)
+            callbacks += f" and more (at least {read + 1}; only the first {read} were read)"
+        removed = f"at least {len(result.tls_removed) + 1}" if result.tls.truncated else f"{len(result.tls_removed)}"
+        lines.append(f"TLS callbacks: {callbacks}" + (f"; {removed} removed" if result.tls_removed else ""))
     config = result.load_config
     if config.present:
         parts = []

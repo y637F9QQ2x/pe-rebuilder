@@ -362,6 +362,26 @@ def test_collect_exports(tmp_path):
     assert offline.exports == live.exports
 
 
+def test_collect_exports_reports_malformed_export_entries(monkeypatch):
+    from dataclasses import replace
+
+    process, view = _live()
+    read = adapter.exports_from_process
+
+    def damaged(*args, **kwargs):
+        modules, notes = read(*args, **kwargs)
+        return [replace(module, skipped=2, name_unreadable=True) if module.name == "USER32.dll" else module
+                for module in modules], notes
+
+    monkeypatch.setattr(adapter, "exports_from_process", damaged)
+    collection = adapter.collect_exports(view, adapter.image_source(view))
+    assert collection.warnings == [
+        "at least 2 malformed export entries of USER32.dll were ignored; IAT slots that hold them may be named by "
+        "ordinal or not matched",
+        "the DLL name in the export directory of USER32.dll could not be read",
+    ]
+
+
 # ------------------------------------------------------------------ operations
 
 

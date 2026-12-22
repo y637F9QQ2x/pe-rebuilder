@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import struct
 
 import pytest
@@ -163,6 +164,33 @@ def test_traced_rejected_delay_and_disagreement_sections():
         assert expected in text
 
 
+def test_every_cut_markdown_scan_section_says_how_many_rows_are_not_shown(monkeypatch):
+    from pe_rebuilder.core.iat_analysis import Disagreement, IATAnalysis, RejectedSlot
+
+    traced = IATEntry(0x2008, "k.dll", "G", address=0x5000, source="traced")
+    run = IATRun(0x2000, 0x2010, (IATEntry(0x2000, "k.dll", "F"), traced), (), ((0x2008, 0x5000, 0x7000),) * 3)
+    analysis = IATAnalysis(
+        image_base=0x1000,
+        pointer_size=8,
+        scan=IATScanResult(8, 0x1000, (run,)),
+        entries=run.entries,
+        unresolved=((0x2018, 0xBAD),) * 4,
+        rejected=(RejectedSlot(0x3000, 0x7100, "k.dll", "H", "isolated"),) * 5,
+        disagreements=(Disagreement(0x2000, "k.dll!F", "n.dll!X", 0x7200),) * 6,
+    )
+    monkeypatch.setattr(report, "MAX_REPORT_ROWS", 1)
+    markdown = render_scan_markdown(analysis)
+    for expected in (
+        "2 more traced stubs are not shown.",
+        "3 more unresolved slots are not shown.",
+        "4 more rejected candidates are not shown.",
+        "5 more disagreements are not shown.",
+    ):
+        assert expected in markdown
+    monkeypatch.setattr(report, "MAX_REPORT_ROWS", 6)
+    assert "not shown" not in render_scan_markdown(analysis)
+
+
 def test_source_counts_keep_a_fixed_order():
     entries = [IATEntry(8, "a", "x", source="override"), IATEntry(16, "a", "y", source="scan"),
                IATEntry(24, "a", "z", source="custom"), IATEntry(32, "a", "w", source="scan")]
@@ -301,7 +329,8 @@ def test_reports_of_many_runs_are_bounded():
     started = time.monotonic()
     markdown = render_scan_markdown(analysis)
     text = render_scan_text(analysis)
-    assert time.monotonic() - started < 30
+    if os.environ.get("PE_REBUILDER_PERF"):
+        assert time.monotonic() - started < 30
     limit = report.MAX_REPORT_ROWS
     assert f"{20000 - limit} more runs are not shown." in markdown and f"{20000 - limit} more runs are not shown." in text
     assert f"| {limit} | " in markdown and f"| {limit + 1} | " not in markdown

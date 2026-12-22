@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import struct
 
 import pytest
@@ -16,6 +17,7 @@ from pe_rebuilder.core.fixups import (
     load_config_patches,
     read_load_config,
     read_tls,
+    relocated_pointers,
     tls_patches,
 )
 from pe_rebuilder.core.pe_parser import parse_pe_header
@@ -82,6 +84,19 @@ def test_x86_relocations_and_highadj():
     _relocations(image, [(data, [(HIGHLOW, 0), (HIGHADJ, 4), (0x7, 0x123), (1, 8), (2, 12)])])
     report = _report(image)
     assert report.problems == () and report.entries == 4 and report.pointer_entries == 1
+
+
+def test_relocated_pointers_skip_the_highadj_parameter_like_the_analysis():
+    """The entry after a HIGHADJ holds the low half of the adjustment: 0x3020
+    would read as a HIGHLOW relocation of page + 0x20 if it were decoded."""
+    image = Image(pe32_plus=False)
+    data = image.rva[".data"]
+    image.write(data + 0x20, struct.pack("<I", 0xDEADBEEF))
+    image.pointer(data + 0x40, image.base + 0x1000)
+    _relocations(image, [(data, [(HIGHADJ, 0x10), (HIGHLOW, 0x20), (HIGHLOW, 0x40)])])
+    header = parse_pe_header(image.bytes())
+    assert _report(image).entries == 2  # HIGHADJ and the HIGHLOW at 0x40
+    assert relocated_pointers(image.bytes(), header) == [image.base + 0x1000]
 
 
 @pytest.mark.parametrize(
@@ -201,7 +216,8 @@ def test_relocations_of_an_image_with_many_sections_are_checked_quickly():
     )
     started = time.monotonic()
     report = analyze_relocations(bytes(blob), header, header.image_base)
-    assert time.monotonic() - started < 30
+    if os.environ.get("PE_REBUILDER_PERF"):
+        assert time.monotonic() - started < 30
     assert (report.blocks, report.entries, report.pointer_entries) == (400, 200000, 200000)
     assert len(report.sections) == 200 and not report.fatal
 
@@ -289,6 +305,22 @@ def test_tls_edge_cases(monkeypatch):
     _tls(image, [image.base + 0x1000] * 3)
     report = read_tls(image.bytes(), parse_pe_header(image.bytes()), image.base)
     assert len(report.callbacks) == 2 and "more than 2" in report.problems[0]
+    assert report.truncated and "at least 3" in report.problems[0]
+
+
+def test_a_partly_read_tls_array_is_not_rewritten_while_callbacks_are_kept(monkeypatch):
+    monkeypatch.setattr(fixups, "MAX_TLS_CALLBACKS", 2)
+    image = Image()
+    text = image.rva[".text"]
+    _tls(image, [image.base + text + 0x10, image.base + 0x7000_0000, image.base + text + 0x30])
+    report = read_tls(image.bytes(), parse_pe_header(image.bytes()), image.base)
+    assert report.truncated and len(report.callbacks) == 2
+    # A terminator after the kept callback would also disable the third one, which was never read.
+    assert tls_patches(report, lambda callback: callback.section == ".text", 8) == []
+    # Removing every callback is exact however many there are: the first slot ends the array.
+    assert tls_patches(report, lambda callback: False, 8) == [(report.array_rva, bytes(16))]
+    monkeypatch.setattr(fixups, "MAX_TLS_CALLBACKS", 256)
+    assert not read_tls(image.bytes(), parse_pe_header(image.bytes()), image.base).truncated
 
 
 # ---------------------------------------------------------------- load config

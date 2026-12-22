@@ -258,3 +258,52 @@ def test_an_image_below_a_selected_address_is_not_inferred_in_the_callback(monke
     assert source.base_origin == adapter.BASE_PENDING and calls == []
     settled = adapter.address_source(raw, 0x400000)
     assert settled.base_origin != adapter.BASE_PENDING and len(calls) == 1
+
+
+def _two_images():
+    first, _ = _relocated_image()
+    second, _ = _relocated_image()
+    return bn.FakeBinaryView(
+        [(0x10000, first.bytes()), (0x400000, second.bytes())], view_type="Raw",
+        file=bn.FakeFileMetadata("d.bndb", "d.bin"),
+    )
+
+
+def test_the_search_for_the_image_below_an_address_is_cancellable():
+    raw = _two_images()
+    with pytest.raises(Cancelled):
+        adapter.source_containing(raw, 0x401010, infer_base=False, is_cancelled=lambda: True)
+    polls = []
+    source, rva = adapter.source_containing(raw, 0x401010, infer_base=False, is_cancelled=lambda: polls.append(1) and False)
+    assert (source.read_address, rva) == (0x400000, 0x1010) and polls
+
+
+@pytest.mark.parametrize("command", ["rebuild", "scan"])
+def test_commands_on_an_address_search_for_its_image_behind_a_progress_dialog(monkeypatch, command):
+    raw = _two_images()
+    plugin._register_settings()
+    searches = []
+    real = adapter.source_containing
+
+    def recording(*args, **kwargs):
+        searches.append(kwargs.get("is_cancelled"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(adapter, "source_containing", recording)
+    started = []
+    monkeypatch.setattr(plugin, "_start", lambda bv, title, work: started.append(title))
+    monkeypatch.setattr(plugin, "_start_rebuild", lambda bv, title, source, **kwargs: started.append(title))
+
+    def run():
+        if command == "rebuild":
+            plugin.rebuild_with_oep_here(raw, 0x401010)
+        else:
+            plugin.scan_selection_command(raw, 0x401010, 16)
+
+    run()
+    assert len(searches) == 1 and searches[0] is not None  # cancellable, not on the main thread
+    assert len(bn.progress_dialogs) == 1 and len(started) == 1
+    bn.progress_cancelled = True
+    errors = len(_errors())
+    run()
+    assert len(started) == 1 and len(_errors()) == errors  # a cancelled search starts nothing and is no error

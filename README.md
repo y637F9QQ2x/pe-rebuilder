@@ -430,7 +430,7 @@ extension does not need it.
 The core in `pe_rebuilder/core/` uses only the Python standard library. The
 tests replace Binary Ninja with a stub of its Python API
 (`tests/fake_binaryninja`), so no Binary Ninja installation is needed. CI runs,
-on Windows, Linux and macOS with Python 3.10 to 3.13:
+on Windows and Linux with Python 3.10 to 3.13:
 
 ```
 python -m pip install pytest "coverage[toml]"
@@ -443,6 +443,7 @@ python -m coverage report
 | Environment variable | Effect |
 |---|---|
 | `PE_REBUILDER_REAL_BINARIES=1` | Also run the tests that parse the system DLLs of this computer and load DLLs with the Windows loader (Windows only; the results depend on the Windows build). |
+| `PE_REBUILDER_PERF=1` | Also check the time budgets of the tests that feed the parsers and reports huge inputs (off by default, because shared CI runners are slow; the work and its results are checked either way). |
 | `BN_PYTHON_API=<dir>` | The directory that contains Binary Ninja's `binaryninja/` Python sources, for the fake API conformance test (found automatically in the usual install locations; skipped when there is none). |
 
 The pefile cross-checks run when `pefile` is installed (`python -m pip install pefile`).

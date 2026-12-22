@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import struct
+from dataclasses import replace
 
 import pytest
 
@@ -11,6 +12,7 @@ from pe_rebuilder.core.exports import (
     ModuleExports,
     build_export_index,
     build_export_map,
+    export_problems,
     module_key,
     parse_export_directory,
     parse_exports,
@@ -157,6 +159,27 @@ def test_unreadable_strings_are_skipped():
     assert module.exports == {0x5000: "#1"}
     assert module.forwarders == {}
     assert module.skipped == 2
+    assert module.name_unreadable
+    assert export_problems([replace(module, name="probe.dll")]) == [
+        "at least 2 malformed export entries of probe.dll were ignored; IAT slots that hold them may be named by "
+        "ordinal or not matched",
+        "the DLL name in the export directory of probe.dll could not be read",
+    ]
+
+
+def test_export_problems_name_each_module_once():
+    space, directory = _directory(functions=[0x5000, 0x5010], names=[("Good", 0), ("Bad", 9)])
+    module = parse_export_directory(space, 0x400000, directory, module_name="one.dll")
+    assert module.skipped == 1 and not module.name_unreadable  # name_rva 0: no DLL name to read
+    assert export_problems([module]) == [
+        "at least 1 malformed export entry of one.dll was ignored; IAT slots that hold them may be named by "
+        "ordinal or not matched"
+    ]
+    clean = parse_exports(_dll().data, base=0x10000000)
+    assert export_problems([clean]) == [] and not clean.name_unreadable
+    assert export_problems([ModuleExports(name="", base=0x1000, skipped=3)])[0].startswith(
+        "at least 3 malformed export entries of the module at 0x1000 were ignored"
+    )
 
 
 def test_ordinals_above_the_limit_and_address_overflow():

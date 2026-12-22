@@ -41,6 +41,7 @@ __all__ = [
     "ModuleExports",
     "build_export_index",
     "build_export_map",
+    "export_problems",
     "module_key",
     "parse_export_directory",
     "parse_exports",
@@ -70,6 +71,8 @@ class ModuleExports:
       function, its ``"#ordinal"`` form.
     * ``forwarders``: label -> forwarder string such as ``"NTDLL.RtlAllocateHeap"``.
     * ``skipped``: malformed entries that were ignored.
+    * ``name_unreadable``: the export directory names a DLL name that could
+      not be read (``dll_name`` is then empty).
     * ``size``: SizeOfImage of the module (0 when unknown).
     * ``hints``: name -> index in the export name pointer table (the hint a
       linker writes into an import's hint/name entry).
@@ -87,6 +90,7 @@ class ModuleExports:
     size: int = 0
     hints: dict[str, int] = field(default_factory=dict)
     resolved: dict[int, str] = field(default_factory=dict)
+    name_unreadable: bool = False
 
 
 @dataclass(frozen=True)
@@ -194,11 +198,13 @@ def parse_export_directory(
         ordinals = struct.unpack(f"<{name_count}H", space.read(ordinals_rva, 2 * name_count))
 
     dll_name = ""
+    name_unreadable = False
     if name_rva:
         try:
             dll_name = decode_name(space.cstring(name_rva, MAX_DLL_NAME_LENGTH))
         except ParseError:
             dll_name = ""
+            name_unreadable = True
 
     skipped = 0
     names_by_index: dict[int, set[str]] = {}
@@ -264,7 +270,25 @@ def parse_export_directory(
         dll_name=dll_name,
         skipped=skipped,
         hints=hints,
+        name_unreadable=name_unreadable,
     )
+
+
+def export_problems(modules: Sequence[ModuleExports]) -> list[str]:
+    """One note per module whose export directory had malformed entries
+    (:attr:`ModuleExports.skipped`) or an unreadable DLL name."""
+    notes = []
+    for module in modules:
+        label = module.name or f"the module at {module.base:#x}"
+        if module.skipped:
+            notes.append(
+                f"at least {module.skipped} malformed export entr{'y' if module.skipped == 1 else 'ies'} of "
+                f"{label} {'was' if module.skipped == 1 else 'were'} ignored; IAT slots that hold them may be "
+                "named by ordinal or not matched"
+            )
+        if module.name_unreadable:
+            notes.append(f"the DLL name in the export directory of {label} could not be read")
+    return notes
 
 
 def parse_exports(
