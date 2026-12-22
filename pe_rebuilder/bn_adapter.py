@@ -208,6 +208,11 @@ class AnnotationResult:
     named: int = 0
     symbols_replaced: int = 0
     comments_kept: int = 0
+    total: int = 0
+    """Number of slots that were to be named."""
+    cancelled: bool = False
+    """True when the command was cancelled before every slot was named; the
+    slots named until then are kept (one undo step)."""
 
 
 # --------------------------------------------------------------------- logging
@@ -1238,18 +1243,24 @@ def exports_from_process(
     *,
     exclude_base: Optional[int] = None,
     is_cancelled: Optional[CancelCallback] = None,
+    progress: Optional[ProgressCallback] = None,
 ) -> tuple[list[ModuleExports], list[str]]:
-    """Exports of every module, read from the process memory behind ``view``."""
+    """Exports of every module, read from the process memory behind ``view``.
+    ``progress`` (optional) is called with ``reading exports k/N: <module>``
+    before each module is read."""
     results, notes = [], []
 
     def reader(address: int, size: int) -> bytes:
         return _safe_read(view, address, size)
 
-    for module in modules:
+    total = len(modules)
+    for number, module in enumerate(modules, 1):
         if is_cancelled is not None and is_cancelled():
             raise Cancelled("reading exports was cancelled")
         if exclude_base is not None and module.base == exclude_base:
             continue
+        if progress is not None:
+            progress(f"reading exports {number}/{total}: {module.name}")
         limit = module.size if 0 < module.size <= MAX_IMAGE_SIZE else MAX_IMAGE_SIZE
         try:
             exported = parse_exports_from_memory(reader, module.base, module_name=module.name, size_limit=limit)
@@ -1647,7 +1658,38 @@ def _process_api_sets(
     return None
 
 
+SUPPORTED_API_SET_VERSION = 6
+_OLDER_API_SET_VERSIONS = (2, 4)
+"""Schema versions of Windows 7 (2) and Windows 8 and 8.1 (4) that are
+recognised but not read."""
+
+
+def _unsupported_schema_version(controller: Any, view: Any, pointer_size: int) -> int:
+    """The version of an older API set schema that ``PEB->ApiSetMap`` of the
+    debugged process points to (0 when none is found).  Only version 6
+    (Windows 10 and later) is read; this names the version in the report when
+    the process's schema is an older one."""
+    pebs = []
+    for teb in _teb_from_registers(controller, pointer_size):
+        for size, peb_offset, map_offset in _layouts(pointer_size):
+            pebs.append((_pointer(view, teb + peb_offset, size), size, map_offset))
+    for peb in _peb_from_backend(controller):
+        for size, _peb_offset, map_offset in _layouts(pointer_size):
+            pebs.append((peb, size, map_offset))
+    for peb, size, map_offset in pebs:
+        address = _pointer(view, peb + map_offset, size) if peb else 0
+        if not address:
+            continue
+        head = _safe_read(view, address, 4)
+        if len(head) == 4:
+            version = int.from_bytes(head, "little")
+            if version in _OLDER_API_SET_VERSIONS:
+                return version
+    return 0
+
+
 def _api_sets(bv: Any, source: ImageSource, pointer_size: int) -> tuple[Optional[dict[str, str]], str]:
+    rejected = ""
     if source.live:
         controller = debugger_controller(bv)
         if controller is not None:
@@ -1655,10 +1697,21 @@ def _api_sets(bv: Any, source: ImageSource, pointer_size: int) -> tuple[Optional
             if found:
                 schema, how = found
                 return schema, f"the debugged process ({how}, {len(schema)} contracts)"
+            version = _unsupported_schema_version(controller, source.view, pointer_size)
+            if version:
+                rejected = (
+                    f"the debugged process's schema is version {version}, which is not read: only version "
+                    f"{SUPPORTED_API_SET_VERSION} (Windows 10 and later) is supported"
+                )
     schema = _local_api_sets()
     if schema:
-        where = "the debugged process's schema was not found; " if source.live else ""
+        if rejected:
+            where = f"{rejected}; "
+        else:
+            where = "the debugged process's schema was not found; " if source.live else ""
         return schema, f"apisetschema.dll of this computer ({where}{len(schema)} contracts)"
+    if rejected:
+        return None, f"not available ({rejected}); API set forwarders are resolved by function name"
     return None, "not available; API set forwarders are resolved by function name"
 
 
@@ -1670,13 +1723,22 @@ def collect_exports(
     use_api_sets: bool = False,
     pointer_size: int = 8,
     is_cancelled: Optional[CancelCallback] = None,
+    progress: Optional[ProgressCallback] = None,
 ) -> ExportCollection:
     """Exports of the other modules of the process: from the debugger when it is
-    connected, else from the module map stored for the view."""
+    connected, else from the module map stored for the view.  ``progress``
+    (optional) reports each module read from the process."""
     collection = ExportCollection()
     if source.live:
         exclude = source.load_base if source.kind != "address" else None
-        modules, notes = exports_from_process(source.view, source.modules, exclude_base=exclude, is_cancelled=is_cancelled)
+        if progress is None:
+            modules, notes = exports_from_process(
+                source.view, source.modules, exclude_base=exclude, is_cancelled=is_cancelled
+            )
+        else:
+            modules, notes = exports_from_process(
+                source.view, source.modules, exclude_base=exclude, is_cancelled=is_cancelled, progress=progress
+            )
         collection.source = f"the debugger ({len(modules)} modules read from process memory)"
     else:
         state = load_state(bv)
@@ -1868,8 +1930,11 @@ def scan_view(
     progress: Optional[ProgressCallback] = None,
     is_cancelled: Optional[CancelCallback] = None,
     inputs: Sequence[tuple[str, str]] = (),
+    export_progress: Optional[ProgressCallback] = None,
 ) -> tuple[IATAnalysis, list[str]]:
-    """Analyse the module's IAT the way a rebuild would (without writing)."""
+    """Analyse the module's IAT the way a rebuild would (without writing).
+    ``export_progress`` (optional) reports each module whose exports are read
+    from the process."""
     notes: list[str] = list(source.notes)
     header, header_notes = read_header(bv, source, header_source=header_source)
     notes += header_notes
@@ -1895,6 +1960,7 @@ def scan_view(
         use_api_sets=use_api_sets,
         pointer_size=header.pointer_size,
         is_cancelled=is_cancelled,
+        progress=export_progress,
     )
     notes += collection.warnings
     if progress:
@@ -1934,13 +2000,15 @@ def rebuild_view(
     progress: Optional[ProgressCallback] = None,
     is_cancelled: Optional[CancelCallback] = None,
     inputs: Sequence[tuple[str, str]] = (),
+    export_progress: Optional[ProgressCallback] = None,
     require_import_directory: bool = False,
 ) -> RebuildResult:
     """Dump the module, collect exports and rebuild a PE file.  ``oep`` is an RVA.
 
     With ``require_import_directory`` (no export information is available) the
     image must have an import directory with usable lookup tables, else
-    :data:`NO_EXPORTS_MESSAGE` is raised."""
+    :data:`NO_EXPORTS_MESSAGE` is raised.  ``export_progress`` (optional)
+    reports each module whose exports are read from the process."""
     notes: list[str] = list(source.notes)
     header, header_notes = read_header(bv, source, header_source=header_source)
     notes += header_notes
@@ -1967,6 +2035,7 @@ def rebuild_view(
             use_api_sets=use_api_sets,
             pointer_size=header.pointer_size,
             is_cancelled=is_cancelled,
+            progress=export_progress,
         )
         notes += collection.warnings
     overlay, overlay_notes = _original_overlay(bv, source, header) if append_overlay else (b"", [])
@@ -2060,21 +2129,45 @@ def _get(bv: Any, method: str, address: int) -> Any:
         return None
 
 
-def annotate_slots(bv: Any, source: ImageSource, entries: Sequence[IATEntry]) -> AnnotationResult:
+ANNOTATION_PROGRESS_EVERY = 64
+"""Slots named between two progress reports of :func:`annotate_slots`."""
+
+
+def annotate_slots(
+    bv: Any,
+    source: ImageSource,
+    entries: Sequence[IATEntry],
+    *,
+    progress: Optional[ProgressCallback] = None,
+    is_cancelled: Optional[CancelCallback] = None,
+) -> AnnotationResult:
     """Name each IAT slot after its import and add ``IAT: <module>!<function>``
     to its comment (a comment the user wrote is kept; the line is added to it).
 
     Slots get an ``ImportAddressSymbol`` named after the function (ordinals as
     ``<module>_Ordinal_<n>``).  The changes form one undo step.  Addresses are
     those of the view the command runs in (``source.view_base``) when it shows
-    the module, else those of the process view."""
+    the module, else those of the process view.
+
+    ``progress`` (optional) is called with ``naming IAT slots k/N`` every
+    :data:`ANNOTATION_PROGRESS_EVERY` slots.  ``is_cancelled()`` (optional) is
+    polled before each slot; when it returns true, naming stops, the slots
+    named so far are kept as one undo step and the result has ``cancelled``
+    set."""
     own_view = source.kind == "view" and (source.view_base is not None or not source.live)
     target = bv if own_view or source.view is None else source.view
     base = source.annotation_base
     symbol_type = binaryninja.SymbolType.ImportAddressSymbol
     named = replaced = kept = 0
+    total = len(entries)
+    cancelled = False
     with _undo_step(target):
-        for entry in entries:
+        for number, entry in enumerate(entries):
+            if is_cancelled is not None and is_cancelled():
+                cancelled = True
+                break
+            if progress is not None and number % ANNOTATION_PROGRESS_EVERY == 0:
+                progress(f"naming IAT slots {number + 1}/{total}")
             address = base + entry.rva
             name = bn_text(_symbol_name(entry))
             previous = _get(target, "get_symbol_at", address)
@@ -2095,7 +2188,7 @@ def annotate_slots(bv: Any, source: ImageSource, entries: Sequence[IATEntry]) ->
                 else:
                     target.set_comment_at(address, line)
             named += 1
-    return AnnotationResult(named, replaced, kept)
+    return AnnotationResult(named, replaced, kept, total=total, cancelled=cancelled)
 
 
 def annotate_iat(bv: Any, source: ImageSource, entries: Sequence[IATEntry]) -> int:

@@ -249,3 +249,13 @@ def test_no_byline_or_ai_wording_in_the_readme():
     lowered = readme.lower()
     for phrase in ("co-authored" + "-by", "generated " + "with", "anthro" + "pic", "clau" + "de"):
         assert phrase not in lowered, phrase
+
+
+def test_plugin_json_bytes_are_canonical(manifest):
+    """plugin.json is written as ``json.dumps(indent=2, ensure_ascii=False)``
+    plus one LF, in UTF-8 without a BOM, with no CR anywhere."""
+    with open(os.path.join(ROOT, "plugin.json"), "rb") as handle:
+        raw = handle.read()
+    assert not raw.startswith(b"\xef\xbb\xbf"), "plugin.json has a byte order mark"
+    assert b"\r" not in raw, "plugin.json has CR line endings"
+    assert raw.decode("utf-8") == json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"

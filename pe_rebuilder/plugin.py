@@ -961,6 +961,7 @@ def _start_scan(
             progress=task.step,
             is_cancelled=task.is_cancelled,
             inputs=inputs,
+            export_progress=task.step,
         )
         for note in problems + notes:
             adapter.get_logger(bv).log_warn(note)
@@ -1029,6 +1030,7 @@ def annotate_command(bv: Any) -> None:
             header_source=header_source,
             progress=task.step,
             is_cancelled=task.is_cancelled,
+            export_progress=task.step,
         )
         for note in problems + notes:
             adapter.get_logger(bv).log_warn(note)
@@ -1038,15 +1040,20 @@ def annotate_command(bv: Any) -> None:
                 "likely causes."
             )
             return
-        outcome = adapter.annotate_slots(bv, source, analysis.entries)
-        text = f"Named {outcome.named} IAT slot{'' if outcome.named == 1 else 's'}"
+        outcome = adapter.annotate_slots(
+            bv, source, analysis.entries, progress=task.step, is_cancelled=task.is_cancelled
+        )
+        if outcome.cancelled:
+            text = f"Named {outcome.named} of {outcome.total} IAT slots before the command was cancelled"
+        else:
+            text = f"Named {outcome.named} IAT slot{'' if outcome.named == 1 else 's'}"
         extras = []
         if outcome.symbols_replaced:
             extras.append(f"{outcome.symbols_replaced} existing symbol(s) renamed")
         if outcome.comments_kept:
             extras.append(f"the IAT line was added to {outcome.comments_kept} existing comment(s)")
         text += f" ({'; '.join(extras)})." if extras else "."
-        task.notify(text + (" Undo reverts all of it in one step." if extras else ""))
+        task.notify(text + (" Undo reverts all of it in one step." if extras or outcome.cancelled else ""))
 
     _start(bv, "Annotate IAT Slots", work)
 

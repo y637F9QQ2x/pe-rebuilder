@@ -359,6 +359,10 @@ in the report.
   pointers only when it has base relocations and the pointers fit a single
   64 KiB- (or page-) aligned address; otherwise the ImageBase in its headers is
   offered, and another address can be given.
+* Only version 6 API set schemas (Windows 10 and later) are read. When the
+  debugged process has an older schema (Windows 7: version 2, Windows 8 and
+  8.1: version 4), the report names its version and `apisetschema.dll` of this
+  computer is used instead, or API set forwarders are resolved by function name.
 
 ## How it is tested
 
