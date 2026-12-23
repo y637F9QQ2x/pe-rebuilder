@@ -1043,6 +1043,9 @@ def annotate_command(bv: Any) -> None:
         outcome = adapter.annotate_slots(
             bv, source, analysis.entries, progress=task.step, is_cancelled=task.is_cancelled
         )
+        if outcome.cancelled and not outcome.named:
+            task.notify("The command was cancelled before any IAT slot was named.")
+            return
         if outcome.cancelled:
             text = f"Named {outcome.named} of {outcome.total} IAT slots before the command was cancelled"
         else:

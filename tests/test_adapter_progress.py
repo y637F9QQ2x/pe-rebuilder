@@ -163,11 +163,53 @@ def test_the_annotate_command_reports_a_cancelled_run():
     )
 
 
+def test_cancelled_before_naming_commits_no_undo_step():
+    _, view = _live()
+    outcome = adapter.annotate_slots(view, adapter.image_source(view), _entries(4), is_cancelled=lambda: True)
+    assert (outcome.named, outcome.total, outcome.cancelled) == (0, 4, True)
+    assert not [event for event in view.file.events if event[0] == "commit"]
+    assert view.file.undo_stack == [] and not view.undo()
+
+
+def test_the_annotate_command_reports_a_run_cancelled_before_naming(monkeypatch):
+    process, view = _live()
+    plugin._register_settings()
+    scan_view = adapter.scan_view
+
+    def scan_then_cancel(*args, **kwargs):
+        found = scan_view(*args, **kwargs)
+        bn.BackgroundTaskThread.started[-1].cancel()  # cancelled after the scan, before the first slot
+        return found
+
+    monkeypatch.setattr(adapter, "scan_view", scan_then_cancel)
+    plugin.annotate_command(view)
+    text = bn.message_boxes[-1]["text"]
+    assert text == "The command was cancelled before any IAT slot was named."
+    assert "Undo" not in text
+    assert not [event for event in view.file.events if event[0] == "commit"]
+
+
 # ------------------------------------------------- API set schema versions
 
 
-def _old_schema(version):
-    return struct.pack("<IIII", version, 0x100, 0, 1) + bytes(0x100)
+def _old_schema(version, names=("MS-Win-Core-Console-L1-1-0",)):
+    """A Windows 7 (version 2) or Windows 8 / 8.1 (version 4) API set schema:
+    header, entry array, then the UTF-16 names and a zeroed value area."""
+    header, entry = (8, 12) if version == 2 else (16, 24)
+    table_end = header + len(names) * entry
+    encoded = [name.encode("utf-16-le") for name in names]
+    data_at = table_end + sum(len(name) for name in encoded)
+    size = data_at + 0x40
+    entries, offset = b"", table_end
+    for name in encoded:
+        if version == 2:
+            entries += struct.pack("<III", offset, len(name), data_at)
+        else:
+            entries += struct.pack("<IIIIII", 0, offset, len(name), 0, 0, data_at)
+        offset += len(name)
+    head = struct.pack("<II", 2, len(names)) if version == 2 else struct.pack("<IIII", 4, size, 0, len(names))
+    blob = head + entries + b"".join(encoded)
+    return blob + bytes(size - len(blob))
 
 
 @pytest.mark.parametrize("version", [2, 4])
@@ -215,6 +257,93 @@ def test_no_note_without_an_older_schema(monkeypatch):
         )
     _, bare = _live(registers={"gsbase": TEB_AT})  # the TEB cannot be read: no PEB
     assert adapter._unsupported_schema_version(debugger.DebuggerController(bare), bare, 8) == 0
+
+
+def _version_at_peb(schema_bytes):
+    regions = [(PEB_AT, bytes(0x68) + struct.pack("<Q", SCHEMA_AT)), (SCHEMA_AT, schema_bytes)]
+    _, view = _live(extra_regions=regions, backend={"r $peb": "$peb=00007ff7f0001000"})
+    return adapter._unsupported_schema_version(debugger.DebuggerController(view), view, 8)
+
+
+def test_an_older_schema_with_several_contracts_is_named():
+    names = ("MS-Win-Core-Console-L1-1-0", "MS-Win-Core-File-L1-1-0", "MS-Win-Security-Base-L1-1-0")
+    assert _version_at_peb(_old_schema(2, names)) == 2
+    assert _version_at_peb(_old_schema(4, names)) == 4
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        struct.pack("<I", 2) + bytes(0x40),  # only the version DWORD: no contracts
+        struct.pack("<I", 4) + bytes(0x40),
+        struct.pack("<II", 2, 0x100) + bytes(0x40),  # the entry array cannot be read
+        struct.pack("<II", 2, 5000) + bytes(0x40),  # more contracts than any schema has
+        struct.pack("<IIII", 4, 8, 0, 1) + bytes(0x40),  # Size smaller than the header
+        struct.pack("<IIII", 4, adapter.MAX_API_SET_SIZE + 1, 0, 1) + bytes(0x40),
+        struct.pack("<IIII", 4, 0x200, 0, 0x40) + bytes(0x200),  # the entry array is larger than Size
+        struct.pack("<IIII", 4, 0x60, 0, 1) + struct.pack("<IIIIII", 0, 0x50, 0x20, 0, 0, 0) + bytes(0x60),  # name past Size
+        struct.pack("<II", 2, 1) + struct.pack("<III", 0, 4, 0) + bytes(0x40),  # name inside the header
+        struct.pack("<II", 2, 1) + struct.pack("<III", 0x14, 3, 0) + bytes(0x40),  # odd UTF-16 length
+        struct.pack("<II", 2, 1) + struct.pack("<III", 0x14, 4, 0) + b"\x01\x02\x03\x04" + bytes(0x40),  # not text
+        struct.pack("<II", 2, 1) + struct.pack("<III", 0x14, 0, 0) + bytes(0x40),  # empty name
+    ],
+    ids=[
+        "v2-dword-only", "v4-dword-only", "v2-unreadable-array", "v2-too-many", "v4-size-below-header",
+        "v4-size-too-large", "v4-array-past-size", "v4-name-past-size", "v2-name-in-header", "v2-odd-length",
+        "v2-not-text", "v2-empty-name",
+    ],
+)
+def test_a_header_that_is_not_a_schema_is_not_named(head):
+    assert _version_at_peb(head) == 0
+
+
+TEB32_AT, PEB32_AT, SCHEMA32_AT = 0x7EF0_0000, 0x7EF0_1000, 0x7EF0_2000
+
+
+def test_the_other_layout_is_not_tried_when_the_modules_own_layout_has_a_peb():
+    # The 64-bit layout of the TEB leads to a PEB whose ApiSetMap is not a
+    # schema; the 32-bit offsets of the same TEB lead to bytes that look like a
+    # version 4 schema.  Only the module's own (64-bit) layout is used.
+    teb = bytes(0x30) + struct.pack("<I", PEB32_AT) + bytes(0x2C) + struct.pack("<Q", PEB_AT)
+    regions = [
+        (TEB_AT, teb),
+        (PEB_AT, bytes(0x68) + struct.pack("<Q", SCHEMA_AT)),
+        (SCHEMA_AT, struct.pack("<I", 7) + bytes(0x40)),
+        (PEB32_AT, bytes(0x38) + struct.pack("<I", SCHEMA32_AT)),
+        (SCHEMA32_AT, _old_schema(4)),
+    ]
+    _, view = _live(extra_regions=regions, registers={"gsbase": TEB_AT})
+    assert adapter._unsupported_schema_version(debugger.DebuggerController(view), view, 8) == 0
+
+
+def test_the_other_layout_is_tried_when_the_modules_own_layout_has_no_peb():
+    teb = bytes(0x30) + struct.pack("<I", PEB32_AT) + bytes(0x2C) + bytes(8)  # no 64-bit PEB pointer
+    regions = [
+        (TEB_AT, teb),
+        (PEB32_AT, bytes(0x38) + struct.pack("<I", SCHEMA32_AT)),
+        (SCHEMA32_AT, _old_schema(4)),
+    ]
+    _, view = _live(extra_regions=regions, registers={"gsbase": TEB_AT})
+    assert adapter._unsupported_schema_version(debugger.DebuggerController(view), view, 8) == 4
+
+
+def test_the_first_peb_with_an_api_set_map_decides():
+    # gsbase leads to a PEB whose ApiSetMap is not a schema; the PEB that
+    # fsbase leads to is not consulted.
+    regions = [
+        (TEB_AT, bytes(0x60) + struct.pack("<Q", PEB_AT)),
+        (PEB_AT, bytes(0x68) + struct.pack("<Q", SCHEMA_AT)),
+        (SCHEMA_AT, struct.pack("<I", 2) + bytes(0x40)),
+        (TEB32_AT, bytes(0x60) + struct.pack("<Q", PEB32_AT)),
+        (PEB32_AT, bytes(0x68) + struct.pack("<Q", SCHEMA32_AT)),
+        (SCHEMA32_AT, _old_schema(4)),
+    ]
+    _, view = _live(extra_regions=regions, registers={"gsbase": TEB_AT, "fsbase": TEB32_AT})
+    assert adapter._unsupported_schema_version(debugger.DebuggerController(view), view, 8) == 0
+    # A PEB with no ApiSetMap does not stop the search.
+    regions[1] = (PEB_AT, bytes(0x70))
+    _, view = _live(extra_regions=regions, registers={"gsbase": TEB_AT, "fsbase": TEB32_AT})
+    assert adapter._unsupported_schema_version(debugger.DebuggerController(view), view, 8) == 4
 
 
 def test_a_version_6_schema_is_still_read():

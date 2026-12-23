@@ -1664,27 +1664,85 @@ _OLDER_API_SET_VERSIONS = (2, 4)
 recognised but not read."""
 
 
+MAX_OLDER_API_SET_CONTRACTS = 4096
+"""Most contracts an older (version 2 or 4) schema header may claim."""
+MAX_OLDER_API_SET_NAME = 0x200
+"""Longest contract name, in bytes, of an older schema."""
+_OLDER_API_SET_LAYOUTS = {2: (8, 12, 0), 4: (16, 24, 4)}
+"""Header size, entry size and offset of the (NameOffset, NameLength) pair in
+an entry, per older schema version."""
+
+
+def _older_schema_version(view: Any, address: int) -> int:
+    """The version (2 or 4) of the older API set schema at ``address`` of the
+    process, or 0 when the bytes there are not one.  The header is checked
+    before a version is named: the contract count, the entry array (readable,
+    and inside the schema's Size for version 4) and every entry's name (inside
+    the schema, after the entry array, of an even, bounded length); the first
+    name must read as printable UTF-16 text."""
+    head = _safe_read(view, address, 16)
+    if len(head) < 8:
+        return 0
+    version = int.from_bytes(head[:4], "little")
+    if version not in _OLDER_API_SET_VERSIONS:
+        return 0
+    header, entry_size, name_field = _OLDER_API_SET_LAYOUTS[version]
+    if version == 2:
+        count, limit = int.from_bytes(head[4:8], "little"), MAX_API_SET_SIZE
+    else:
+        if len(head) < 16:
+            return 0
+        limit, _flags, count = struct.unpack_from("<III", head, 4)
+        if not header <= limit <= MAX_API_SET_SIZE:
+            return 0
+    table_end = header + count * entry_size
+    if not 0 < count <= MAX_OLDER_API_SET_CONTRACTS or table_end > limit:
+        return 0
+    table = _safe_read(view, address + header, count * entry_size)
+    if len(table) != count * entry_size:
+        return 0
+    names = [struct.unpack_from("<II", table, index * entry_size + name_field) for index in range(count)]
+    for offset, length in names:
+        if not 0 < length <= MAX_OLDER_API_SET_NAME or length % 2 or offset < table_end or offset + length > limit:
+            return 0
+    offset, length = names[0]
+    first = _safe_read(view, address + offset, length)
+    if len(first) != length:
+        return 0
+    if any(not 0x20 <= unit <= 0x7E for (unit,) in struct.iter_unpack("<H", first)):
+        return 0
+    return version
+
+
+def _api_set_map_addresses(controller: Any, view: Any, pointer_size: int) -> Iterator[int]:
+    """``PEB->ApiSetMap`` of each PEB found, in the order the PEBs are tried.
+    For a TEB, the other pointer size's layout is tried only when the
+    module's own layout gives no PEB; for a PEB the backend prints, only when
+    the module's own layout gives no ApiSetMap."""
+    for teb in _teb_from_registers(controller, pointer_size):
+        for size, peb_offset, map_offset in _layouts(pointer_size):
+            peb = _pointer(view, teb + peb_offset, size)
+            if peb:
+                yield _pointer(view, peb + map_offset, size)
+                break
+    for peb in _peb_from_backend(controller):
+        for size, _peb_offset, map_offset in _layouts(pointer_size):
+            address = _pointer(view, peb + map_offset, size)
+            if address:
+                yield address
+                break
+
+
 def _unsupported_schema_version(controller: Any, view: Any, pointer_size: int) -> int:
     """The version of an older API set schema that ``PEB->ApiSetMap`` of the
     debugged process points to (0 when none is found).  Only version 6
     (Windows 10 and later) is read; this names the version in the report when
-    the process's schema is an older one."""
-    pebs = []
-    for teb in _teb_from_registers(controller, pointer_size):
-        for size, peb_offset, map_offset in _layouts(pointer_size):
-            pebs.append((_pointer(view, teb + peb_offset, size), size, map_offset))
-    for peb in _peb_from_backend(controller):
-        for size, _peb_offset, map_offset in _layouts(pointer_size):
-            pebs.append((peb, size, map_offset))
-    for peb, size, map_offset in pebs:
-        address = _pointer(view, peb + map_offset, size) if peb else 0
-        if not address:
-            continue
-        head = _safe_read(view, address, 4)
-        if len(head) == 4:
-            version = int.from_bytes(head, "little")
-            if version in _OLDER_API_SET_VERSIONS:
-                return version
+    the process's schema is an older one.  The first PEB with a non-zero
+    ApiSetMap decides: a version is named only when a valid older schema
+    header is there (:func:`_older_schema_version`)."""
+    for address in _api_set_map_addresses(controller, view, pointer_size):
+        if address:
+            return _older_schema_version(view, address)
     return 0
 
 
@@ -2153,17 +2211,19 @@ def annotate_slots(
     :data:`ANNOTATION_PROGRESS_EVERY` slots.  ``is_cancelled()`` (optional) is
     polled before each slot; when it returns true, naming stops, the slots
     named so far are kept as one undo step and the result has ``cancelled``
-    set."""
+    set.  Cancelled before the first slot, no undo step is opened."""
     own_view = source.kind == "view" and (source.view_base is not None or not source.live)
     target = bv if own_view or source.view is None else source.view
     base = source.annotation_base
     symbol_type = binaryninja.SymbolType.ImportAddressSymbol
     named = replaced = kept = 0
     total = len(entries)
+    if is_cancelled is not None and is_cancelled():
+        return AnnotationResult(0, 0, 0, total=total, cancelled=True)  # no empty undo step
     cancelled = False
     with _undo_step(target):
         for number, entry in enumerate(entries):
-            if is_cancelled is not None and is_cancelled():
+            if number and is_cancelled is not None and is_cancelled():  # the first slot was polled above
                 cancelled = True
                 break
             if progress is not None and number % ANNOTATION_PROGRESS_EVERY == 0:
