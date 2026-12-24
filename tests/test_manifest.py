@@ -150,7 +150,7 @@ def test_dependencies_are_empty(manifest):
 
 def test_manifest_file_encoding():
     raw = _read("plugin.json")
-    assert not raw.startswith("﻿") and raw.endswith("\n")
+    assert not raw.startswith("\ufeff") and raw.endswith("\n")
     json.loads(raw)
 
 

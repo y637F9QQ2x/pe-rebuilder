@@ -34,7 +34,7 @@ def test_parse_paths_and_inline_exports():
 def test_round_trip():
     specs = [
         ModuleSpec("a.dll", 0x10000, path="relative/a.dll"),
-        ModuleSpec("名前.dll", (1 << 64) - 0x10000, exports={5: "#5", 1: "First", (1 << 64) - 1: "Last"}),
+        ModuleSpec("\u540d\u524d.dll", (1 << 64) - 0x10000, exports={5: "#5", 1: "First", (1 << 64) - 1: "Last"}),
         ModuleSpec("empty.dll", 0, exports={}),
     ]
     text = dump_module_map(specs)

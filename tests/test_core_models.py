@@ -28,7 +28,7 @@ def test_ordinal_round_trip():
 
 
 def test_names_round_trip_any_bytes():
-    for raw in (b"CreateFileW", b"\xff\xfe\x80", "名前".encode("utf-8"), bytes(range(1, 256))):
+    for raw in (b"CreateFileW", b"\xff\xfe\x80", "\u540d\u524d".encode("utf-8"), bytes(range(1, 256))):
         assert encode_function_name(decode_name(raw)) == raw
 
 

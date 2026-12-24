@@ -1,4 +1,4 @@
-"""Regression tests for defects found by the 2026-12 audit (core modules)."""
+"""Regression tests for hardening fixes in the core modules."""
 
 from __future__ import annotations
 

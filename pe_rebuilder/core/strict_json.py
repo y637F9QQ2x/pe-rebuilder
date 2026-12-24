@@ -51,7 +51,7 @@ def load_strict_json(document: Union[str, bytes, bytearray], what: str, max_size
         except UnicodeDecodeError as exc:
             raise ParseError(f"{what} is not UTF-8: {exc.reason}") from None
     elif isinstance(document, str):
-        text = document[1:] if document.startswith("﻿") else document
+        text = document[1:] if document.startswith("\ufeff") else document
     else:
         raise ParseError(f"expected str or bytes, not {type(document).__name__}")
     if len(text) > max_size:

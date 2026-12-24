@@ -1,4 +1,4 @@
-"""Regression tests for defects found by the 2026-12 audit (adapter and plugin)."""
+"""Regression tests for hardening fixes in the adapter and plugin."""
 
 from __future__ import annotations
 
