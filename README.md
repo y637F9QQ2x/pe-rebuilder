@@ -8,80 +8,83 @@ Windows loader can resolve again.
 
 ## Installation
 
-- **Extension Manager:** `Plugins > Manage Extensions`, search for
-  `PE Rebuilder` and install it (once it is listed there).
-- **Manually:** clone or unpack this repository into the Binary Ninja user
-  plugin folder (`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
+Install PE Rebuilder from the Extension Manager (`Plugins > Manage Extensions`,
+search for `PE Rebuilder`), or clone or unpack this repository into the Binary
+Ninja user plugin folder (`Plugins > Open Plugin Folder...`) and restart Binary
+Ninja:
 
-  ```
-  git clone https://github.com/y637F9QQ2x/pe-rebuilder
-  ```
+```
+git clone https://github.com/y637F9QQ2x/pe-rebuilder
+```
 
 Requires Binary Ninja build 10601 or newer with Python 3. There are no Python
 dependencies outside the standard library.
 
 ## Quick start
 
-All commands are in the **Plugins > PE Rebuilder** menu; they also appear in the
+All commands are in the *Plugins > PE Rebuilder* menu; they also appear in the
 right-click menu of the disassembly and linear views, under *Plugins*. Commands
 that do not apply are greyed out: the debugger commands without a connected
 debugger, the clear commands when there is nothing to clear, and the commands
 that work on the view's module in a view that is neither a PE file nor a Raw
 view starting with an MZ header.
 
-**With the debugger** (the usual way):
+### With the debugger (the usual way)
 
 1. Open the packed program, start it under the Binary Ninja debugger and run it
    until it has unpacked itself and reached its original entry point (OEP).
-2. Either right-click the OEP and choose **Rebuild PE with Entry Point Here...**,
-   or, while the debugger is paused there, choose **Rebuild PE with Current IP as
-   Entry Point...**. Save the file. A report opens that lists the imports, the
-   entry point and where it came from, and every problem found.
-3. Optionally run **Save Module Map from Debugger...**, so the same dump can be
+2. Either right-click the OEP and choose *Rebuild PE with Entry Point Here...*,
+   or, while the debugger is paused there, choose
+   *Rebuild PE with Current IP as Entry Point...*. Save the file. A report opens
+   that lists the imports, the entry point and where it came from, and every
+   problem found.
+3. Optionally run *Save Module Map from Debugger...*, so the same dump can be
    rebuilt later without the debugger.
 
-To rebuild another module of the process (an unpacked DLL), use **Rebuild
-Module...**; for a PE image that a loader mapped by hand into memory (no module
-entry), use **Rebuild PE at Address...** with the address of its MZ header.
+To rebuild another module of the process (an unpacked DLL), use
+*Rebuild Module...*; for a PE image that a loader mapped by hand into memory (no
+module entry), use *Rebuild PE at Address...* with the address of its MZ header.
 Both ask for the entry point (the header's, the debugger's instruction pointer
-when it is inside the image, or an address); **Rebuild PE with Entry Point
-Here...** on an address inside such a module or image rebuilds that one, and
-**Scan Module IAT...**, **Scan IAT at Address...** and **Scan IAT in Selection**
+when it is inside the image, or an address). *Rebuild PE with Entry Point Here...*
+on an address inside such a module or image rebuilds that one, and
+*Scan Module IAT...*, *Scan IAT at Address...* and *Scan IAT in Selection*
 preview them.
 
-**Without the debugger** (a dump written by another tool):
+### Without the debugger
 
-1. Open the dump as a **Raw** view (*File > Open with Options...*, view type
-   Raw). A memory dump has the memory layout, so Binary Ninja's PE loader, which
+A dump written by another tool is rebuilt from a Raw view and a module map:
+
+1. Open the dump as a Raw view (*File > Open with Options...*, view type Raw).
+   A memory dump has the memory layout, so Binary Ninja's PE loader, which
    expects a file layout, would map it wrongly.
-2. **Load Module Map...** with a map of the process the dump came from (see
-   below), and **Set Module Base...** if the dump's headers do not record the
+2. Run *Load Module Map...* with a map of the process the dump came from (see
+   below), and *Set Module Base...* if the dump's headers do not record the
    address the module was loaded at. When its relocated pointers show that the
    image was relocated to another address than the ImageBase in its headers (a
    manual mapper that did not update them), that address is used, with a note.
-3. **Rebuild PE...**
+3. Run *Rebuild PE...*.
 
-**Scan IAT** shows what a rebuild would import, without writing anything.
+*Scan IAT* shows what a rebuild would import, without writing anything.
 
 ## What it does
 
-1. **Reads the memory image** of the module (SizeOfImage bytes). With the
-   debugger connected it is read from the debugged process; otherwise the open
-   view is used: a dump opened as a Raw view is read from its first byte, any
+1. PE Rebuilder reads the memory image of the module (SizeOfImage bytes). With
+   the debugger connected it is read from the debugged process; otherwise the
+   open view is used: a dump opened as a Raw view is read from its first byte, any
    other view at its image base. Unreadable pages are replaced by zeros and
    reported. If the headers in memory are damaged (an anti-dump trick), the
    headers of the file on disk are used; data directories a packer wiped in
    memory (Export, Resource, TLS, ...) are filled from the headers on disk when
    they point at data in the image.
-2. **Decides the imports**, using every source of evidence:
-   * **The import directory in memory.** When it survived, its lookup tables
+2. The imports are decided from five sources:
+   * When the import directory in memory survived, its lookup tables
      (`OriginalFirstThunk`) name the function behind every slot they describe,
      including slots a hook or shim redirected, imports by ordinal and API set
      DLL names (`api-ms-win-crt-runtime-l1-1-0.dll`). These names win over the
      slot values. A descriptor whose slots mostly hold other functions is a
      decoy and is ignored; every disagreement is listed in the report.
-   * **The IAT scan.** Every pointer-aligned slot of the sections whose value is
-     the address of a function exported by another module is an IAT hit; hits
+   * The IAT scan counts every pointer-aligned slot of the sections whose value
+     is the address of a function exported by another module as an IAT hit; hits
      separated by at most one slot (the NULL between two DLLs) form a run.
      Forwarded exports are followed (`KERNEL32.HeapAlloc` to
      `NTDLL.RtlAllocateHeap`). When an address belongs to several modules, the
@@ -90,46 +93,47 @@ preview them.
      DLL it forwards to (kernelbase, ntdll, combase, sechost, ucrtbase, win32u,
      ...), so a program that imported `ole32!CoCreateInstance` is rebuilt to
      import it from ole32, not combase.
-   * **Redirection stubs.** A slot that points to a small stub - `jmp rel32`,
+   * A slot that points to a small redirection stub is traced, up to four hops,
+     to the export it leads to. The stub forms decoded are `jmp rel32`,
      `jmp [mem]` (including x64 `jmp [rip+0]; dq target`), `push imm32; ret`,
-     `mov reg, imm; jmp reg` or `push reg; ret` - is traced, up to four hops, to
-     the export it leads to. Slots inside and next to IAT runs and in the IAT
-     data directory are traced; with the debugger, so are slots that point into
-     executable memory that belongs to no module (when the debugger reports a
-     memory map). Traced slots are marked in the report.
-   * **Delay-load imports.** Delay-load IAT slots that the program already
-     bound are reset to their delay-load thunks (taken from the unload IAT or
-     found as MSVC `lea rax, [slot]; jmp` / `mov eax, slot; jmp` thunks), and the
-     module handle variable is cleared, so the DLLs stay optional. A DLL whose
-     bound slots cannot be reset is imported normally (setting *Delay-Load
-     Imports*).
-   * **Import overrides** (below) correct, add or drop slots by hand.
+     `mov reg, imm; jmp reg` and `push reg; ret`. Slots inside and next to IAT
+     runs and in the IAT data directory are traced; with the debugger, so are
+     slots that point into executable memory that belongs to no module (when
+     the debugger reports a memory map). Traced slots are marked in the report.
+   * Delay-load IAT slots that the program already bound are reset to their
+     delay-load thunks (taken from the unload IAT or found as MSVC
+     `lea rax, [slot]; jmp` / `mov eax, slot; jmp` thunks), and the module
+     handle variable is cleared, so the DLLs stay optional. A DLL whose bound
+     slots cannot be reset is imported normally (setting *Delay-Load Imports*).
+   * Import overrides (below) correct, add or drop slots by hand.
 
-   A lone hit - a run of one slot outside the IAT and import directories - is
+   A lone hit (a run of one slot outside the IAT and import directories) is
    usually a global variable holding a function pointer from `GetProcAddress`,
    so it is only imported when code reads it with `call [slot]`, `jmp [slot]`
    or `mov reg, [slot]`. A slot in a code section other than the one holding
    most slots is never imported, because the loader could only fill it if that
    code section were made writable. Every rejected candidate is listed in the
    report with its reason.
-3. **Repairs run-time state** the image carries: the base relocation directory
-   is validated (block sizes, pages, entry types for the machine, targets
-   inside the image and the sections, relocated pointers that really point into
-   the image, and coverage of the code) and removed when it would stop the file
-   from loading or does not describe the image (setting *Base Relocations*);
-   when the relocated pointers all point into the image at another address, the
-   load base is wrong, not the directory: it is kept and the report says
-   "the image seems to be loaded at" that address;
-   the load config's `/GS` security cookie is reset to its default so it is
-   initialised again; Control Flow Guard check/dispatch pointers that hold
-   addresses of this process are pointed at equivalent `ret` / `jmp rax` stubs
-   in the image; TLS callbacks are listed (and can be removed, setting *TLS
-   Callbacks*); non-zero bytes after a section's VirtualSize are kept.
-4. **Converts the memory layout to a file layout.** Raw offsets and sizes are
+3. Run-time state that the image carries is repaired:
+   * The base relocation directory is checked for block sizes, pages, entry
+     types for the machine, targets inside the image and the sections,
+     relocated pointers that point into the image, and coverage of the code. It
+     is removed when it would stop the file from loading or does not describe
+     the image (setting *Base Relocations*). When the relocated pointers all
+     point into the image at another address, the load base is taken to be
+     wrong and the directory is kept; the report says
+     "the image seems to be loaded at" that address.
+   * The load config's `/GS` security cookie is reset to its default so it is
+     initialised again.
+   * Control Flow Guard check/dispatch pointers that hold addresses of this
+     process are pointed at equivalent `ret` / `jmp rax` stubs in the image.
+   * TLS callbacks are listed (and can be removed, setting *TLS Callbacks*).
+   * Non-zero bytes after a section's VirtualSize are kept.
+4. The memory layout becomes a file layout. Raw offsets and sizes are
    recomputed for FileAlignment; SizeOfImage, SizeOfHeaders, the section table
    and the PE checksum are rewritten. Images with a SectionAlignment below the
    page size keep file layout equal to memory layout, as Windows requires.
-5. **Writes a new import section** (`.imports` by default) holding the import
+5. A new import section (`.imports` by default) is written, holding the import
    descriptors, one lookup table per descriptor, the hint/name entries (with the
    real hints from the exporting DLLs) and the DLL names. Each descriptor's
    `FirstThunk` points at the original IAT slots, which the program's code
@@ -137,7 +141,7 @@ preview them.
    IAT data directories point to the new tables. When the slots are spread over
    several data sections, the IAT directory covers the section holding most of
    them and the other ones are made writable.
-6. **Finishes the file.** ImageBase becomes the address the module was loaded
+6. Last, ImageBase becomes the address the module was loaded
    at; the entry point is the header's, the one you picked, or the one
    remembered for the view (the report says which). The Security and Bound
    Import directories are cleared, FORCE_INTEGRITY is cleared because the file
@@ -147,28 +151,26 @@ preview them.
    programs that read their own file keep working. The original file is the one
    the view was opened from, else the file the debugger reports for the module
    (it must have the module's machine and SizeOfImage); when no overlay could
-   be appended, the report says why. Everything else in the
-   original headers (DOS stub, Rich header, versions, stack and heap sizes) is
-   kept.
+   be appended, the report says why. Everything else in the original headers
+   (DOS stub, Rich header, versions, stack and heap sizes) is kept.
 
 The written file is parsed back and its import directory is compared with what
 was built before the command reports success. If no imports could be rebuilt,
 the command asks before writing the file, and the report starts with
 **Imports were NOT rebuilt** and the reason.
 
-**Dump Image Without Rebuilding Imports...** only converts the layout and keeps
+*Dump Image Without Rebuilding Imports...* only converts the layout and keeps
 the import directory found in memory; it puts the lookup values back into the
 IAT slots (as they are on disk before binding) and clears binding time stamps.
-Bound delay-load IAT slots are reset to their delay-load thunks and the module
-handle variables are cleared, as Rebuild PE does; a delay-loaded DLL whose
-bound slots cannot be reset is reported, as its IAT still holds addresses of the
-dumped process.
+It handles delay-load slots and module handle variables as *Rebuild PE...* does
+(step 2); a delay-loaded DLL whose bound slots cannot be reset is reported,
+because its IAT still holds addresses of the dumped process.
 It warns about descriptors without `OriginalFirstThunk` (Borland/Delphi, old
 linkers), whose IAT then holds addresses the loader cannot read as names.
 
 ## Commands
 
-Every command is in the **Plugins > PE Rebuilder** menu:
+Every command is in the *Plugins > PE Rebuilder* menu:
 
 | Command | What it does |
 |---|---|
@@ -214,15 +216,15 @@ module map is not used until the debugger disconnects. The module base then
 selects the module of the process loaded at that address (or a PE image mapped
 there by hand). When that is not the view's own module (it has another name,
 another address and other headers than the view's file), it is treated like a
-module picked with Rebuild Module...: the view's file on disk (headers,
+module picked with *Rebuild Module...*: the view's file on disk (headers,
 directories, overlay), its import overrides, its remembered entry point and its
-addresses are not used for it. The remembered entry point is only used for the
-view's own module, not by Rebuild Module... or Rebuild PE at Address....
+addresses are not used for it. The remembered entry point applies to the view's
+own module only; *Rebuild Module...* and *Rebuild PE at Address...* ignore it.
 
 ## Where the export information comes from
 
-* **Debugger connected:** the modules reported by the Binary Ninja debugger are
-  used and their export directories are read from the process memory. API set
+* With the debugger connected, the modules reported by the Binary Ninja debugger
+  are used and their export directories are read from the process memory. API set
   forwarders (`api-ms-*`, `ext-ms-*`) are resolved with the API set schema of
   the process: `PEB->ApiSetMap`, with the PEB found through the
   `gsbase`/`fsbase` register when the debug adapter exposes it, else through the
@@ -232,7 +234,7 @@ view's own module, not by Rebuild Module... or Rebuild PE at Address....
   this computer is used (the report says so; with remote or cross-OS debugging
   it may not match the target), else the usual host DLLs are searched for the
   function name.
-* **No debugger:** a *module map* lists the modules, their load addresses and
+* Without the debugger, a *module map* lists the modules, their load addresses and
   either their exports or a path to the DLL file (its export directory is read
   from the file and rebased):
 
@@ -261,8 +263,8 @@ the rebuilt hint/name entries use; `path` is used only when `exports` is absent
 `C:\Windows\...` stay absolute on every system; it must name a regular file of at
 most 256 MiB); `size` is the module's
 SizeOfImage. Version 1 maps (exactly one of `path` and `exports`) and version 2
-maps (one name per address, no `hints`) are still read. *Save Module Map from
-Debugger...* embeds the exports read from process memory, with their hints and
+maps (one name per address, no `hints`) are still read.
+*Save Module Map from Debugger...* embeds the exports read from process memory, with their hints and
 all their names (setting *Embed Exports in Module Maps*), so the map stays exact
 when DLL files on disk are updated, modules were patched in memory or have no
 file.
@@ -300,7 +302,7 @@ own override file; Clear Import Overrides forgets all of them.
 
 ## Settings
 
-The settings are in the **PE Rebuilder** group of Binary Ninja's settings.
+The settings are in the *PE Rebuilder* group of Binary Ninja's settings.
 
 | Setting | Title | Default | Meaning |
 |---|---|---|---|
@@ -339,13 +341,13 @@ in the report.
 * Only the module's own sections are scanned for IAT slots. Stubs in other
   memory are followed, but an IAT that a packer built in memory allocated
   outside the image is not found.
-* Tracing slots that point into memory of no module needs the debugger's
-  memory map; without it, only slots inside and next to IAT runs and in the IAT
-  directory are traced.
+* Slots outside the IAT runs and the IAT directory that point to stubs in memory
+  of no module are traced only when the debugger reports a memory map.
 * Lone hits are checked for code references with a byte-pattern search of the
   code sections, not with disassembly.
-* Relocations are validated, not rebuilt. When they are removed the file only
-  loads at its ImageBase; for a DLL that address must be free.
+* PE Rebuilder keeps or removes the base relocation directory (step 3) and
+  never writes new relocation entries. When the directory is removed, the file
+  only loads at its ImageBase; for a DLL that address must be free.
 * Delay-load slots can only be reset when the unload IAT or MSVC-style thunks
   are present; otherwise the DLL is imported normally.
 * CFG pointers are restored with `ret` / `jmp rax` stubs found in the code; when
@@ -386,9 +388,9 @@ dependencies and is tested with pytest:
 * cross-checks of rebuilt synthetic files with
   [pefile](https://github.com/erocarrera/pefile) when it is installed (and, opt-in,
   of system binaries);
-* seeded fuzzing (at least 2000 iterations per parser) that only accepts the
-  plugin's own error types on malformed input;
-* the plugin commands against a fake Binary Ninja API and debugger.
+* seeded fuzzing (at least 2000 iterations per parser) that only accepts
+  PE Rebuilder's own error types on malformed input;
+* the PE Rebuilder commands against a fake Binary Ninja API and debugger.
 
 ## Prior art
 
