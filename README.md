@@ -9,9 +9,9 @@ Windows loader can resolve again.
 ## Installation
 
 Install PE Rebuilder from the Extension Manager (`Plugins > Manage Extensions`,
-search for `PE Rebuilder`), or clone or unpack this repository into the Binary
-Ninja user plugin folder (`Plugins > Open Plugin Folder...`) and restart Binary
-Ninja:
+search for `PE Rebuilder`). To install it by hand, clone or unpack this
+repository into the Binary Ninja user plugin folder
+(`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
 
 ```
 git clone https://github.com/y637F9QQ2x/pe-rebuilder
@@ -141,18 +141,18 @@ A dump written by another tool is rebuilt from a Raw view and a module map:
    IAT data directories point to the new tables. When the slots are spread over
    several data sections, the IAT directory covers the section holding most of
    them and the other ones are made writable.
-6. Last, ImageBase becomes the address the module was loaded
-   at; the entry point is the header's, the one you picked, or the one
-   remembered for the view (the report says which). The Security and Bound
-   Import directories are cleared, FORCE_INTEGRITY is cleared because the file
-   is no longer signed, debug directory entries get file offsets that match the
-   new layout. The overlay of the original file (data after its last section,
-   without the certificate) is appended, so installers and self-extracting
-   programs that read their own file keep working. The original file is the one
-   the view was opened from, else the file the debugger reports for the module
-   (it must have the module's machine and SizeOfImage); when no overlay could
-   be appended, the report says why. Everything else in the original headers
-   (DOS stub, Rich header, versions, stack and heap sizes) is kept.
+6. ImageBase becomes the address the module was loaded at; the entry point is
+   the header's, the one you picked, or the one remembered for the view (the
+   report says which). The Security and Bound Import directories are cleared,
+   FORCE_INTEGRITY is cleared because the file is no longer signed, debug
+   directory entries get file offsets that match the new layout. The overlay of
+   the original file (data after its last section, without the certificate) is
+   appended, so installers and self-extracting programs that read their own file
+   keep working. The original file is the one the view was opened from, else the
+   file the debugger reports for the module (it must have the module's machine
+   and SizeOfImage); when no overlay could be appended, the report says why.
+   Everything else in the original headers (DOS stub, Rich header, versions,
+   stack and heap sizes) is kept.
 
 The written file is parsed back and its import directory is compared with what
 was built before the command reports success. If no imports could be rebuilt,
@@ -263,8 +263,8 @@ the rebuilt hint/name entries use; `path` is used only when `exports` is absent
 `C:\Windows\...` stay absolute on every system; it must name a regular file of at
 most 256 MiB); `size` is the module's
 SizeOfImage. Version 1 maps (exactly one of `path` and `exports`) and version 2
-maps (one name per address, no `hints`) are still read.
-*Save Module Map from Debugger...* embeds the exports read from process memory, with their hints and
+maps (one name per address, no `hints`) are still read. *Save Module Map from
+Debugger...* embeds the exports read from process memory, with their hints and
 all their names (setting *Embed Exports in Module Maps*), so the map stays exact
 when DLL files on disk are updated, modules were patched in memory or have no
 file.
@@ -341,8 +341,8 @@ in the report.
 * Only the module's own sections are scanned for IAT slots. Stubs in other
   memory are followed, but an IAT that a packer built in memory allocated
   outside the image is not found.
-* Slots outside the IAT runs and the IAT directory that point to stubs in memory
-  of no module are traced only when the debugger reports a memory map.
+* Following a stub in memory of no module from a slot that lies away from every
+  IAT run and outside the IAT directory needs the debugger's memory map.
 * Lone hits are checked for code references with a byte-pattern search of the
   code sections, not with disassembly.
 * PE Rebuilder keeps or removes the base relocation directory (step 3) and
