@@ -341,8 +341,8 @@ in the report.
 * Only the module's own sections are scanned for IAT slots. Stubs in other
   memory are followed, but an IAT that a packer built in memory allocated
   outside the image is not found.
-* Following a stub in memory of no module from a slot that lies away from every
-  IAT run and outside the IAT directory needs the debugger's memory map.
+* Without a memory map from the debugger, stubs in memory of no module are
+  traced only from slots in or next to IAT runs and in the IAT directory.
 * Lone hits are checked for code references with a byte-pattern search of the
   code sections, not with disassembly.
 * PE Rebuilder keeps or removes the base relocation directory (step 3) and
